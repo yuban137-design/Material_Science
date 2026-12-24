@@ -113,6 +113,7 @@ class MainWindow(QMainWindow):
         self._build_menu_and_toolbar()
         self._build_central_layout()
         self._build_statusbar()
+        self.plots_panel.status_message.connect(self.lbl_status_msg.setText)
         self._apply_current_theme()
         self._update_undo_redo_actions()
 

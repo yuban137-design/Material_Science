@@ -304,6 +304,34 @@ def build_qss(palette: ThemePalette) -> str:
         border-color: {p.accent};
         font-weight: 600;
     }}
+    QToolButton[popupMode="1"] {{
+        padding-right: 19px;
+    }}
+    QToolButton::menu-button {{
+        border: none;
+        border-left: 1px solid {p.border};
+        border-top-right-radius: 4px;
+        border-bottom-right-radius: 4px;
+        width: 16px;
+        background-color: transparent;
+    }}
+    QToolButton::menu-button:hover {{
+        background-color: {p.bg_hover};
+    }}
+    QFrame#ToggleStrip {{
+        background-color: {p.bg_card};
+        border: 1px solid {p.border_subtle};
+        border-radius: 5px;
+    }}
+    QCheckBox#CompactToggle {{
+        spacing: 4px;
+        font-size: 11px;
+        color: {p.text_primary};
+    }}
+    QCheckBox#CompactToggle::indicator {{
+        width: 13px;
+        height: 13px;
+    }}
     QPushButton#PrimaryButton {{
         background-color: {p.accent};
         color: {p.accent_text};

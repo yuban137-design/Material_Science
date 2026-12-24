@@ -495,3 +495,295 @@ def test_overlay_and_hud_zorder_hierarchy(qapp, tmp_path: Path):
     finally:
         win.close()
         _pump(4)
+
+
+def test_plots_panel_series_toggles_and_clipboard(qapp, tmp_path: Path):
+    """Verify individual curve/series visibility toggles (incl. all-hidden) and PNG/TSV clipboard copy."""
+    shot_env = os.environ.get("OPENCRYSTAL_SCREENSHOT_DIR", "").strip()
+    shot_dir = Path(shot_env) if shot_env else tmp_path
+    clipboard = QApplication.clipboard()
+
+    win = MainWindow(theme_mode="dark")
+    try:
+        win.resize(1520, 920)
+        win.show()
+        win.load_ctf_sync(DEMO_CTF)
+        _pump(8)
+
+        panel = win.plots_panel
+
+        # --- 1. Statistics Tab: overview toggles + auto-scale + screenshot + clipboard ---
+        panel.tabs.setCurrentIndex(0)
+        panel.set_stats_submode("overview")
+        _pump(6)
+        assert len(panel.stats_fig.axes) == 2
+        ymax_with_corr = panel.stats_fig.axes[1].get_ylim()[1]
+
+        # Hide Correlated (相邻点): Uncorrelated + Mackenzie should auto-scale cleanly
+        panel.set_series_visible("misori_corr", False)
+        assert panel.is_series_visible("misori_corr") is False
+        _pump(6)
+        ymax_no_corr = panel.stats_fig.axes[1].get_ylim()[1]
+        assert ymax_no_corr < ymax_with_corr * 0.6, (
+            f"Expected misorientation y-axis to auto-scale down without Σ3 spike: {ymax_no_corr} vs {ymax_with_corr}"
+        )
+
+        # Capture full-window screenshot of Statistics tab with 相邻点 unchecked + toggle bar + copy button
+        win.set_map_mode("IPF-Z")
+        win.set_bc_blend(0.35)
+        _grab_window(win, shot_dir / "gui_stats_toggles_copy.png")
+
+        # Clipboard PNG copy of Statistics chart
+        assert panel.copy_stats_image(dpi=240) is True
+        img_stats = clipboard.image()
+        assert not img_stats.isNull()
+        assert img_stats.width() > 400 and img_stats.height() > 400
+
+        # Clipboard TSV copy of Statistics (overview)
+        assert panel.copy_stats_data_tsv() is True
+        tsv_overview = clipboard.text()
+        assert "\t" in tsv_overview
+        assert len(tsv_overview.strip().splitlines()) >= 10
+
+        # Edge case: uncheck ALL overview series -> zero crash
+        for k in ("misori_corr", "misori_uncorr", "misori_mackenzie", "ecd_mean", "ecd_aw"):
+            panel.set_series_visible(k, False)
+            assert panel.is_series_visible(k) is False
+        _pump(4)
+        for k in ("misori_corr", "misori_uncorr", "misori_mackenzie", "ecd_mean", "ecd_aw"):
+            panel.set_series_visible(k, True)
+
+        # --- 2. Statistics Tab: boundaries toggles (incl. all hidden) + TSV ---
+        panel.set_stats_submode("boundaries")
+        _pump(4)
+        assert panel.copy_stats_data_tsv() is True
+        tsv_bdy = clipboard.text()
+        assert "\t" in tsv_bdy and "HAGB" in tsv_bdy
+
+        bdy_keys = ("gb_lagb", "gb_hagb", "gb_phase", "csl_3", "csl_5", "csl_7", "csl_9", "csl_11", "csl_27")
+        for k in bdy_keys:
+            panel.set_series_visible(k, False)
+            assert panel.is_series_visible(k) is False
+        _pump(4)
+        for k in bdy_keys:
+            panel.set_series_visible(k, True)
+
+        # --- 3. Statistics Tab: scalar toggles (incl. all hidden) + TSV ---
+        panel.set_stats_submode("scalar")
+        _pump(4)
+        assert panel.copy_stats_data_tsv() is True
+        tsv_scalar = clipboard.text()
+        assert "\t" in tsv_scalar and len(tsv_scalar.strip().splitlines()) >= 5
+
+        for k in ("scalar_mean", "scalar_median", "scalar_p90"):
+            panel.set_series_visible(k, False)
+            assert panel.is_series_visible(k) is False
+        _pump(4)
+        for k in ("scalar_mean", "scalar_median", "scalar_p90"):
+            panel.set_series_visible(k, True)
+
+        # --- 4. Texture Tab: toggles across PF/IPF/ODF + PNG clipboard ---
+        win.compute_texture_sync(submode="pf")
+        _pump(6)
+        assert panel.copy_texture_image(dpi=240) is True
+        img_tex = clipboard.image()
+        assert not img_tex.isNull()
+        assert img_tex.width() > 400 and img_tex.height() > 400
+
+        for sub in ("pf", "ipf", "odf"):
+            panel.set_texture_submode(sub)
+            panel.set_series_visible("tex_contour_lines", False)
+            panel.set_series_visible("tex_guides", False)
+            _pump(3)
+            panel.set_series_visible("tex_contour_lines", True)
+            panel.set_series_visible("tex_guides", True)
+            _pump(3)
+
+        # --- 5. Line Profile Tab: toggles (incl. BC off & all hidden) + screenshot + PNG/TSV clipboard ---
+        win.set_map_mode("Schmid")
+        win.set_bc_blend(0.25)
+        win.draw_line_profile(25.0, 35.0, 195.0, 125.0)
+        _pump(6)
+        assert len(panel.line_fig.axes) == 2  # primary + twinx BC
+
+        # Uncheck 带衬度 BC -> twinx BC axis removed cleanly
+        panel.set_series_visible("line_bc", False)
+        assert panel.is_series_visible("line_bc") is False
+        _pump(6)
+        assert len(panel.line_fig.axes) == 1, "Unchecking line_bc must hide secondary BC axes"
+
+        # Capture full-window screenshot of Line Profile with 带衬度 BC unchecked
+        _grab_window(win, shot_dir / "gui_line_toggles_copy.png")
+
+        # Clipboard PNG copy of Line Profile
+        assert panel.copy_line_image(dpi=240) is True
+        img_line = clipboard.image()
+        assert not img_line.isNull()
+        assert img_line.width() > 400 and img_line.height() > 400
+
+        # Clipboard TSV copy of Line Profile
+        assert panel.copy_line_data_tsv() is True
+        tsv_line = clipboard.text()
+        line_rows = tsv_line.strip().splitlines()
+        assert len(line_rows) >= 50
+        assert "\t" in line_rows[0] and "\t" in line_rows[1]
+
+        # Edge cases: BC-only and ALL unchecked -> zero crash
+        panel.set_series_visible("line_p2p", False)
+        panel.set_series_visible("line_p2o", False)
+        panel.set_series_visible("line_sigma3", False)
+        panel.set_series_visible("line_bc", True)
+        _pump(4)
+        panel.set_series_visible("line_bc", False)
+        _pump(4)
+        for k in ("line_p2p", "line_p2o", "line_bc", "line_sigma3"):
+            panel.set_series_visible(k, True)
+
+        # --- 6. Grain Table Tab: TSV clipboard copy respecting sort order ---
+        panel.tabs.setCurrentIndex(3)
+        _pump(4)
+        assert panel.copy_grain_table_tsv() is True
+        tsv_grains = clipboard.text()
+        grain_rows = tsv_grains.strip().splitlines()
+        assert len(grain_rows) == win._grain_result.n_grains + 1
+        assert "\t" in grain_rows[0] and "\t" in grain_rows[1]
+    finally:
+        win.close()
+        _pump(4)
+
+
+def test_movable_hud_elements_drag_export_and_reset(qapp, tmp_path: Path):
+    """Verify dragging, hit-testing, clamping, z-order, export, and reset for all 5 movable HUDs."""
+    from types import SimpleNamespace
+    from matplotlib.collections import LineCollection
+    from matplotlib.patches import FancyBboxPatch
+
+    shot_env = os.environ.get("OPENCRYSTAL_SCREENSHOT_DIR", "").strip()
+    shot_dir = Path(shot_env) if shot_env else tmp_path
+
+    def _hud_center_display(mc, name: str) -> tuple[float, float]:
+        assert name in mc._hud_rects, f"HUD '{name}' not in _hud_rects: {list(mc._hud_rects.keys())}"
+        rx, ry, rw, rh = mc._hud_rects[name]
+        if name == "colorbar":
+            tr = mc.figure.transFigure
+        else:
+            tr = mc._ax.transAxes
+        p0 = tr.transform((rx, ry))
+        p1 = tr.transform((rx + rw, ry + rh))
+        return float(0.5 * (p0[0] + p1[0])), float(0.5 * (p0[1] + p1[1]))
+
+    def _drag_hud(mc, name: str, dx_px: float, dy_px: float) -> None:
+        # Force draw so Matplotlib window_extent / transforms are up to date
+        mc.canvas.draw()
+        _pump(4)
+        cx, cy = _hud_center_display(mc, name)
+        assert mc.hud_hit_test(cx, cy) == name, f"Expected hud_hit_test({cx:.1f}, {cy:.1f}) == {name}"
+        ev_down = SimpleNamespace(button=1, x=cx, y=cy, inaxes=mc._ax, xdata=50.0, ydata=50.0)
+        ev_move = SimpleNamespace(button=1, x=cx + dx_px, y=cy + dy_px, inaxes=mc._ax, xdata=60.0, ydata=60.0)
+        ev_up = SimpleNamespace(button=1, x=cx + dx_px, y=cy + dy_px, inaxes=mc._ax, xdata=60.0, ydata=60.0)
+        mc._on_press(ev_down)
+        assert mc._dragging_hud == name
+        mc._on_motion(ev_move)
+        mc._on_release(ev_up)
+        assert mc._dragging_hud is None
+        _pump(6)
+
+    win = MainWindow(theme_mode="dark")
+    try:
+        win.resize(1520, 920)
+        win.show()
+        win.load_ctf_sync(DEMO_CTF)
+        _pump(10)
+
+        mc = win.map_canvas
+
+        # --- 1. IPF-Z: drag scalebar, triad, and ipf_key via simulated mouse events ---
+        win.set_map_mode("IPF-Z")
+        win.set_bc_blend(0.35)
+        win.set_overlay_enabled("HAGB", True)
+        win.set_overlay_enabled("CSL3", True)
+        mc.canvas.draw()
+        _pump(6)
+
+        orig_crosshair = mc._crosshair_rc
+        _drag_hud(mc, "scalebar", -140.0, 90.0)
+        _drag_hud(mc, "triad", 80.0, 120.0)
+        _drag_hud(mc, "ipf_key", -160.0, -90.0)
+        # Dragging HUDs must NOT trigger point inspect / alter crosshair
+        assert mc._crosshair_rc == orig_crosshair
+
+        for hud in ("scalebar", "triad", "ipf_key"):
+            pos = mc.get_hud_position(hud)
+            assert pos is not None
+            assert 0.0 <= pos[0] <= 1.0 and 0.0 <= pos[1] <= 1.0
+
+        # Verify z-order still strictly holds after dragging ipf_key/scalebar/triad over CSL Σ3 lines!
+        assert mc._key_ax is not None and mc._key_ax.get_zorder() >= 30
+        max_lc_z = max(float(c.get_zorder()) for c in mc._ax.collections if isinstance(c, LineCollection))
+        hud_pills = [p for p in mc._ax.patches if isinstance(p, FancyBboxPatch)]
+        assert len(hud_pills) >= 2
+        assert min(float(p.get_zorder()) for p in hud_pills) > max_lc_z
+        assert mc._key_ax.get_zorder() > max(float(p.get_zorder()) for p in hud_pills)
+
+        # Capture screenshot 1: IPF-Z with moved scalebar/triad/ipf_key + Statistics toggles & copy button
+        win.plots_panel.tabs.setCurrentIndex(0)
+        _grab_window(win, shot_dir / "gui_moved_hud_ipfz.png")
+
+        # Export preserves moved HUD positions & does not corrupt live hitboxes
+        saved_rects = dict(mc._hud_rects)
+        exp_ipf = tmp_path / "export_moved_ipf.png"
+        mc.export_figure(str(exp_ipf), dpi=150)
+        assert exp_ipf.exists() and exp_ipf.stat().st_size > 15_000
+        assert mc._hud_rects == saved_rects
+
+        # --- 2. Rex: drag discrete legend pill via mouse ---
+        win.set_map_mode("Rex")
+        mc.canvas.draw()
+        _pump(6)
+        _drag_hud(mc, "legend", -150.0, -100.0)
+        leg_pos = mc.get_hud_position("legend")
+        assert leg_pos is not None and 0.0 <= leg_pos[0] <= 1.0 and 0.0 <= leg_pos[1] <= 1.0
+        rex_pills = [p for p in mc._ax.patches if isinstance(p, FancyBboxPatch)]
+        assert len(rex_pills) >= 3
+        rex_lc_max = max(float(c.get_zorder()) for c in mc._ax.collections if isinstance(c, LineCollection))
+        assert min(float(p.get_zorder()) for p in rex_pills) > rex_lc_max
+
+        # --- 3. KAM: drag horizontal colorbar onto the map (and drag a second time!) ---
+        win.set_map_mode("KAM")
+        win.set_bc_blend(0.20)
+        mc.canvas.draw()
+        _pump(6)
+        _drag_hud(mc, "colorbar", 0.0, 260.0)
+        cb_pos1 = mc.get_hud_position("colorbar")
+        assert cb_pos1 is not None and cb_pos1[1] > 0.13, f"Expected colorbar over map, got {cb_pos1}"
+        # Drag the over-map colorbar a second time cleanly
+        _drag_hud(mc, "colorbar", 25.0, -40.0)
+        cb_pos2 = mc.get_hud_position("colorbar")
+        assert cb_pos2 is not None and cb_pos2 != cb_pos1
+        assert mc._cax is not None and mc._cax.get_zorder() > mc._ax.get_zorder()
+
+        # Capture screenshot 2: KAM with floating over-map colorbar + moved scalebar/triad
+        _grab_window(win, shot_dir / "gui_moved_hud_kam_colorbar.png")
+
+        # Export scalar map with moved over-map colorbar
+        exp_kam = tmp_path / "export_moved_kam.png"
+        mc.export_figure(str(exp_kam), dpi=150)
+        assert exp_kam.exists() and exp_kam.stat().st_size > 15_000
+
+        # --- 4. Out-of-bounds clamping via set_hud_position ---
+        for name in ("scalebar", "triad", "ipf_key", "legend", "colorbar"):
+            mc.set_hud_position(name, -5.0, -5.0)
+            p_lo = mc.get_hud_position(name)
+            assert p_lo is not None and 0.0 <= p_lo[0] <= 1.0 and 0.0 <= p_lo[1] <= 1.0
+            mc.set_hud_position(name, 5.0, 5.0)
+            p_hi = mc.get_hud_position(name)
+            assert p_hi is not None and 0.0 <= p_hi[0] <= 1.0 and 0.0 <= p_hi[1] <= 1.0
+
+        # --- 5. reset_hud_positions restores all 5 HUD elements to None ---
+        mc.reset_hud_positions()
+        _pump(4)
+        for name in ("scalebar", "triad", "ipf_key", "legend", "colorbar"):
+            assert mc.get_hud_position(name) is None
+    finally:
+        win.close()
+        _pump(4)

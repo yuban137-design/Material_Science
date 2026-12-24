@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,12 @@ from matplotlib.figure import Figure
 import matplotlib
 import matplotlib.cm as cm
 from matplotlib.colors import Normalize
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QImage
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -24,6 +27,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -38,6 +42,38 @@ from PySide6.QtWidgets import (
 from opencrystal.core.dataset import EBSDDataset
 
 from .theme import DARK_PALETTE, ThemePalette, style_matplotlib_axes
+
+
+DEFAULT_SERIES_VISIBILITY: dict[str, bool] = {
+    # Tab 1: Statistics - overview
+    "misori_corr": True,
+    "misori_uncorr": True,
+    "misori_mackenzie": True,
+    "ecd_mean": True,
+    "ecd_aw": True,
+    # Tab 1: Statistics - boundaries
+    "gb_lagb": True,
+    "gb_hagb": True,
+    "gb_phase": True,
+    "csl_3": True,
+    "csl_5": True,
+    "csl_7": True,
+    "csl_9": True,
+    "csl_11": True,
+    "csl_27": True,
+    # Tab 1: Statistics - scalar
+    "scalar_mean": True,
+    "scalar_median": True,
+    "scalar_p90": True,
+    # Tab 2: Texture
+    "tex_contour_lines": True,
+    "tex_guides": True,
+    # Tab 3: Line Profile
+    "line_p2p": True,
+    "line_p2o": True,
+    "line_bc": True,
+    "line_sigma3": True,
+}
 
 
 class _NumericTableItem(QTableWidgetItem):
@@ -59,6 +95,7 @@ class PlotsPanelWidget(QWidget):
 
     grain_selected = Signal(int)
     texture_compute_requested = Signal(dict)  # params dict
+    status_message = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -84,6 +121,11 @@ class PlotsPanelWidget(QWidget):
         self._stats_submode: str = "overview"  # 'overview', 'boundaries', 'scalar'
         self._texture_submode: str = "pf"      # 'pf', 'ipf', 'odf'
 
+        # Series visibility state & checkbox registry
+        self._series_visible: dict[str, bool] = dict(DEFAULT_SERIES_VISIBILITY)
+        self._series_checks: dict[str, QCheckBox] = {}
+        self._btn_orig_labels: dict[int, str] = {}
+
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -99,6 +141,20 @@ class PlotsPanelWidget(QWidget):
         self._build_line_tab()
         self._build_grain_table_tab()
 
+    def _make_series_checkbox(self, key: str, label: str, callback: Any, tip: str = "") -> QCheckBox:
+        chk = QCheckBox(label)
+        chk.setObjectName("CompactToggle")
+        chk.setChecked(self._series_visible.get(key, True))
+        if tip:
+            chk.setToolTip(tip)
+        chk.toggled.connect(lambda checked, k=key, cb=callback: self._on_series_toggled(k, checked, cb))
+        self._series_checks[key] = chk
+        return chk
+
+    def _on_series_toggled(self, key: str, checked: bool, callback: Any) -> None:
+        self._series_visible[key] = bool(checked)
+        callback()
+
     # ------------------------------------------------------------------
     # Tab 1: Statistics
     # ------------------------------------------------------------------
@@ -106,7 +162,7 @@ class PlotsPanelWidget(QWidget):
         tab = QWidget()
         lay = QVBoxLayout(tab)
         lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(6)
+        lay.setSpacing(5)
 
         # Compact KPI strip (2 x 3)
         kpi_card = QFrame()
@@ -139,7 +195,7 @@ class PlotsPanelWidget(QWidget):
             kpi_grid.addLayout(box, r, c)
         lay.addWidget(kpi_card)
 
-        # Sub-view selector row
+        # Sub-view selector row + Copy split button
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(4)
         self._stats_btn_group = QButtonGroup(self)
@@ -163,14 +219,94 @@ class PlotsPanelWidget(QWidget):
 
         ctrl_row.addStretch(1)
 
-        self.combo_scalar_hist = QComboBox()
-        self.combo_scalar_hist.addItems(["KAM (°)", "GOS (°)", "GROD (°)", "Schmid m", "GND (log10)", "MAD (°)"])
-        self.combo_scalar_hist.setVisible(False)
-        self.combo_scalar_hist.currentIndexChanged.connect(lambda _i: self.render_statistics())
-        ctrl_row.addWidget(self.combo_scalar_hist)
+        self.btn_copy_stats = QToolButton()
+        self.btn_copy_stats.setText("复制图像")
+        self.btn_copy_stats.setToolTip("单击复制当前统计图表到剪贴板，点击右侧下拉箭头复制 300 DPI 高清图或 Origin/Excel TSV 数据")
+        self.btn_copy_stats.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_copy_stats.clicked.connect(lambda _chk=False: self.copy_stats_image(240))
+        stats_menu = QMenu(self.btn_copy_stats)
+        act_stats_300 = QAction("复制高清图像 (300 DPI)", stats_menu)
+        act_stats_300.triggered.connect(lambda _chk=False: self.copy_stats_image(300))
+        act_stats_tsv = QAction("复制统计数据 (Origin/Excel TSV)", stats_menu)
+        act_stats_tsv.triggered.connect(lambda _chk=False: self.copy_stats_data_tsv())
+        stats_menu.addAction(act_stats_300)
+        stats_menu.addAction(act_stats_tsv)
+        self.btn_copy_stats.setMenu(stats_menu)
+        ctrl_row.addWidget(self.btn_copy_stats)
         lay.addLayout(ctrl_row)
 
-        self.stats_fig = Figure(figsize=(4.6, 6.0), dpi=105)
+        # Dynamic curve/series visibility strips per statistics submode
+        self._stats_toggle_frames: dict[str, QFrame] = {}
+
+        # (a) overview toggle strip
+        ov_strip = QFrame()
+        ov_strip.setObjectName("ToggleStrip")
+        ov_lay = QHBoxLayout(ov_strip)
+        ov_lay.setContentsMargins(7, 3, 7, 3)
+        ov_lay.setSpacing(7)
+        for key, lbl in [
+            ("misori_corr", "相邻点"),
+            ("misori_uncorr", "非相邻"),
+            ("misori_mackenzie", "Mackenzie"),
+            ("ecd_mean", "均值线"),
+            ("ecd_aw", "面积加权"),
+        ]:
+            ov_lay.addWidget(self._make_series_checkbox(key, lbl, self.render_statistics))
+        ov_lay.addStretch(1)
+        lay.addWidget(ov_strip)
+        self._stats_toggle_frames["overview"] = ov_strip
+
+        # (b) boundaries toggle strip (2 compact tidy rows)
+        bd_strip = QFrame()
+        bd_strip.setObjectName("ToggleStrip")
+        bd_vlay = QVBoxLayout(bd_strip)
+        bd_vlay.setContentsMargins(7, 3, 7, 3)
+        bd_vlay.setSpacing(3)
+
+        bd_row1 = QHBoxLayout()
+        bd_row1.setSpacing(10)
+        lbl_gb = QLabel("晶界:")
+        lbl_gb.setObjectName("MutedLabel")
+        lbl_gb.setStyleSheet("font-size: 11px;")
+        bd_row1.addWidget(lbl_gb)
+        for key, lbl in [("gb_lagb", "LAGB"), ("gb_hagb", "HAGB"), ("gb_phase", "相界")]:
+            bd_row1.addWidget(self._make_series_checkbox(key, lbl, self.render_statistics))
+        bd_row1.addStretch(1)
+        bd_vlay.addLayout(bd_row1)
+
+        bd_row2 = QHBoxLayout()
+        bd_row2.setSpacing(8)
+        lbl_csl = QLabel("CSL:")
+        lbl_csl.setObjectName("MutedLabel")
+        lbl_csl.setStyleSheet("font-size: 11px;")
+        bd_row2.addWidget(lbl_csl)
+        for sig in (3, 5, 7, 9, 11, 27):
+            bd_row2.addWidget(self._make_series_checkbox(f"csl_{sig}", f"Σ{sig}", self.render_statistics))
+        bd_row2.addStretch(1)
+        bd_vlay.addLayout(bd_row2)
+
+        bd_strip.setVisible(False)
+        lay.addWidget(bd_strip)
+        self._stats_toggle_frames["boundaries"] = bd_strip
+
+        # (c) scalar toggle strip (includes scalar selector + reference line toggles)
+        sc_strip = QFrame()
+        sc_strip.setObjectName("ToggleStrip")
+        sc_lay = QHBoxLayout(sc_strip)
+        sc_lay.setContentsMargins(7, 3, 7, 3)
+        sc_lay.setSpacing(8)
+        self.combo_scalar_hist = QComboBox()
+        self.combo_scalar_hist.addItems(["KAM (°)", "GOS (°)", "GROD (°)", "Schmid m", "GND (log10)", "MAD (°)"])
+        self.combo_scalar_hist.currentIndexChanged.connect(lambda _i: self.render_statistics())
+        sc_lay.addWidget(self.combo_scalar_hist)
+        for key, lbl in [("scalar_mean", "均值"), ("scalar_median", "中位数"), ("scalar_p90", "P90")]:
+            sc_lay.addWidget(self._make_series_checkbox(key, lbl, self.render_statistics))
+        sc_lay.addStretch(1)
+        sc_strip.setVisible(False)
+        lay.addWidget(sc_strip)
+        self._stats_toggle_frames["scalar"] = sc_strip
+
+        self.stats_fig = Figure(figsize=(4.6, 5.8), dpi=105)
         self.stats_canvas = FigureCanvasQTAgg(self.stats_fig)
         self.stats_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         lay.addWidget(self.stats_canvas, 1)
@@ -184,7 +320,7 @@ class PlotsPanelWidget(QWidget):
         tab = QWidget()
         lay = QVBoxLayout(tab)
         lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(6)
+        lay.setSpacing(5)
 
         ctrl_card = QFrame()
         ctrl_card.setObjectName("CardFrame")
@@ -227,7 +363,7 @@ class PlotsPanelWidget(QWidget):
         ctrl_grid.setColumnStretch(3, 2)
         lay.addWidget(ctrl_card)
 
-        # Sub-selector row + Compute button
+        # Sub-selector row + Compute & Copy buttons
         mode_row = QHBoxLayout()
         mode_row.setSpacing(4)
         self._tex_btn_group = QButtonGroup(self)
@@ -249,9 +385,41 @@ class PlotsPanelWidget(QWidget):
         self.btn_calc_texture.setObjectName("PrimaryButton")
         self.btn_calc_texture.clicked.connect(self._emit_texture_request)
         mode_row.addWidget(self.btn_calc_texture)
+
+        self.btn_copy_tex = QToolButton()
+        self.btn_copy_tex.setText("复制图像")
+        self.btn_copy_tex.setToolTip("复制当前极图 / 反极图 / ODF 高清图像到剪贴板")
+        self.btn_copy_tex.setEnabled(False)
+        self.btn_copy_tex.clicked.connect(lambda _chk=False: self.copy_texture_image(240))
+        mode_row.addWidget(self.btn_copy_tex)
         lay.addLayout(mode_row)
 
-        self.tex_fig = Figure(figsize=(4.6, 5.4), dpi=105)
+        # Texture display options strip
+        tex_strip = QFrame()
+        tex_strip.setObjectName("ToggleStrip")
+        tex_lay = QHBoxLayout(tex_strip)
+        tex_lay.setContentsMargins(7, 3, 7, 3)
+        tex_lay.setSpacing(12)
+        tex_lay.addWidget(
+            self._make_series_checkbox(
+                "tex_contour_lines",
+                "叠加等值线",
+                self.render_texture,
+                "在 MUD 等值填色图上叠加等高线轮廓",
+            )
+        )
+        tex_lay.addWidget(
+            self._make_series_checkbox(
+                "tex_guides",
+                "参考十字/轴标",
+                self.render_texture,
+                "显示极图十字准线与 RD/TD 标注、反极图顶点标注或 ODF 参考线",
+            )
+        )
+        tex_lay.addStretch(1)
+        lay.addWidget(tex_strip)
+
+        self.tex_fig = Figure(figsize=(4.6, 5.2), dpi=105)
         self.tex_canvas = FigureCanvasQTAgg(self.tex_fig)
         self.tex_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         lay.addWidget(self.tex_canvas, 1)
@@ -265,20 +433,55 @@ class PlotsPanelWidget(QWidget):
         tab = QWidget()
         lay = QVBoxLayout(tab)
         lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(6)
+        lay.setSpacing(5)
 
         hdr = QHBoxLayout()
+        hdr.setSpacing(5)
         self.lbl_line_info = QLabel("未绘制线扫 — 请选择“线扫剖面”工具在地图上拖拽")
         self.lbl_line_info.setObjectName("MutedLabel")
         self.lbl_line_info.setWordWrap(True)
+
+        self.btn_copy_line = QToolButton()
+        self.btn_copy_line.setText("复制图像")
+        self.btn_copy_line.setToolTip("单击复制线扫剖面图像到剪贴板，下拉可复制 300 DPI 图像或 Origin/Excel TSV 数据")
+        self.btn_copy_line.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_copy_line.setEnabled(False)
+        self.btn_copy_line.clicked.connect(lambda _chk=False: self.copy_line_image(240))
+        line_menu = QMenu(self.btn_copy_line)
+        act_line_300 = QAction("复制高清图像 (300 DPI)", line_menu)
+        act_line_300.triggered.connect(lambda _chk=False: self.copy_line_image(300))
+        act_line_tsv = QAction("复制线扫数据 (Origin/Excel TSV)", line_menu)
+        act_line_tsv.triggered.connect(lambda _chk=False: self.copy_line_data_tsv())
+        line_menu.addAction(act_line_300)
+        line_menu.addAction(act_line_tsv)
+        self.btn_copy_line.setMenu(line_menu)
+
         self.btn_export_line_csv = QPushButton("导出 CSV")
         self.btn_export_line_csv.setEnabled(False)
         self.btn_export_line_csv.clicked.connect(self._export_line_csv)
+
         hdr.addWidget(self.lbl_line_info, 1)
+        hdr.addWidget(self.btn_copy_line)
         hdr.addWidget(self.btn_export_line_csv)
         lay.addLayout(hdr)
 
-        self.line_fig = Figure(figsize=(4.6, 5.6), dpi=105)
+        # Compact curve visibility strip for Line Profile
+        line_strip = QFrame()
+        line_strip.setObjectName("ToggleStrip")
+        line_lay = QHBoxLayout(line_strip)
+        line_lay.setContentsMargins(7, 3, 7, 3)
+        line_lay.setSpacing(10)
+        for key, lbl in [
+            ("line_p2p", "点对点 P2P"),
+            ("line_p2o", "相对起点 P2O"),
+            ("line_bc", "带衬度 BC"),
+            ("line_sigma3", "Σ3 (60°)"),
+        ]:
+            line_lay.addWidget(self._make_series_checkbox(key, lbl, self.render_line_profile))
+        line_lay.addStretch(1)
+        lay.addWidget(line_strip)
+
+        self.line_fig = Figure(figsize=(4.6, 5.4), dpi=105)
         self.line_canvas = FigureCanvasQTAgg(self.line_fig)
         self.line_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         lay.addWidget(self.line_canvas, 1)
@@ -292,15 +495,25 @@ class PlotsPanelWidget(QWidget):
         tab = QWidget()
         lay = QVBoxLayout(tab)
         lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(6)
+        lay.setSpacing(5)
 
         hdr = QHBoxLayout()
-        self.lbl_grain_summary = QLabel("点击任意晶粒行可在地图高亮并更新 3D 晶胞")
+        hdr.setSpacing(5)
+        self.lbl_grain_summary = QLabel("点击任意晶粒行高亮地图与 3D 晶胞")
         self.lbl_grain_summary.setObjectName("MutedLabel")
+        self.lbl_grain_summary.setToolTip("点击列标题按数值排序，点击任意晶粒行高亮地图晶粒并更新 3D 晶胞")
+
+        self.btn_copy_grains = QPushButton("复制表格")
+        self.btn_copy_grains.setToolTip("按当前排序复制晶粒表 (TSV) 到剪贴板，可直接粘贴至 Excel / Origin / Word")
+        self.btn_copy_grains.setEnabled(False)
+        self.btn_copy_grains.clicked.connect(lambda _chk=False: self.copy_grain_table_tsv())
+
         self.btn_export_grains_csv = QPushButton("导出 CSV")
         self.btn_export_grains_csv.setEnabled(False)
         self.btn_export_grains_csv.clicked.connect(self._export_grains_csv)
+
         hdr.addWidget(self.lbl_grain_summary, 1)
+        hdr.addWidget(self.btn_copy_grains)
         hdr.addWidget(self.btn_export_grains_csv)
         lay.addLayout(hdr)
 
@@ -332,6 +545,265 @@ class PlotsPanelWidget(QWidget):
         lay.addWidget(self.grain_table, 1)
 
         self.tabs.addTab(tab, "晶粒表")
+
+    # ------------------------------------------------------------------
+    # Public Series Visibility API
+    # ------------------------------------------------------------------
+    def set_series_visible(self, key: str, visible: bool) -> None:
+        """Programmatically show/hide an individual curve, bar, or guide overlay."""
+        vis = bool(visible)
+        self._series_visible[key] = vis
+        chk = self._series_checks.get(key)
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(vis)
+            chk.blockSignals(False)
+
+        if key.startswith(("misori_", "ecd_", "gb_", "csl_", "scalar_")):
+            self.render_statistics()
+        elif key.startswith("tex_"):
+            self.render_texture()
+        elif key.startswith("line_"):
+            self.render_line_profile()
+
+    def is_series_visible(self, key: str) -> bool:
+        """Return whether a given curve/series key is currently visible."""
+        return bool(self._series_visible.get(key, True))
+
+    # ------------------------------------------------------------------
+    # Clipboard Copy Helpers & Public Methods
+    # ------------------------------------------------------------------
+    def _flash_button_feedback(self, button: QWidget | None, text: str = "已复制 ✓", duration_ms: int = 1500) -> None:
+        if button is None or not hasattr(button, "text") or not hasattr(button, "setText"):
+            return
+        bid = id(button)
+        if bid not in self._btn_orig_labels:
+            self._btn_orig_labels[bid] = str(button.text())
+        orig = self._btn_orig_labels[bid]
+        button.setText(text)
+
+        def _restore() -> None:
+            try:
+                button.setText(orig)
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(duration_ms, _restore)
+
+    def _copy_figure_to_clipboard(
+        self,
+        fig: Figure,
+        dpi: int = 240,
+        label: str = "图表",
+        button: QWidget | None = None,
+    ) -> bool:
+        """Render a Matplotlib figure to an in-memory PNG and copy it to the system clipboard."""
+        app = QApplication.instance()
+        if app is None:
+            return False
+        buf = io.BytesIO()
+        fig.savefig(
+            buf,
+            format="png",
+            dpi=dpi,
+            facecolor=self._palette.mpl_fig_bg,
+            bbox_inches="tight",
+            pad_inches=0.08,
+        )
+        qimg = QImage.fromData(buf.getvalue(), "PNG")
+        if qimg.isNull():
+            self.status_message.emit(f"复制{label}失败：无法编码图像")
+            return False
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return False
+        clipboard.setImage(qimg)
+        self._flash_button_feedback(button)
+        self.status_message.emit(
+            f"已复制高清{label}到剪贴板 ({qimg.width()}×{qimg.height()} px, {dpi} DPI)"
+        )
+        return True
+
+    def _copy_text_to_clipboard(
+        self,
+        text: str,
+        label: str = "数据",
+        button: QWidget | None = None,
+    ) -> bool:
+        """Copy TSV tabular text to the system clipboard for Origin / Excel pasting."""
+        if not text.strip():
+            self.status_message.emit(f"暂无可复制的{label}")
+            return False
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return False
+        clipboard.setText(text)
+        self._flash_button_feedback(button)
+        self.status_message.emit(f"已复制{label}到剪贴板（可直接粘贴至 Origin / Excel）")
+        return True
+
+    def copy_stats_image(self, dpi: int = 240) -> bool:
+        """Copy the active Statistics figure to clipboard as high-DPI PNG."""
+        if self._dataset is None:
+            self.status_message.emit("请先加载 EBSD 数据集后再复制统计图像")
+            return False
+        return self._copy_figure_to_clipboard(
+            self.stats_fig, dpi=dpi, label="统计图表", button=self.btn_copy_stats
+        )
+
+    def copy_stats_data_tsv(self) -> bool:
+        """Copy tabular TSV data of the currently active Statistics submode to clipboard."""
+        if self._dataset is None:
+            self.status_message.emit("请先加载 EBSD 数据集后再复制统计数据")
+            return False
+
+        lines: list[str] = []
+        if self._stats_submode == "overview":
+            if self._grain_result is not None and self._grain_result.n_grains > 0:
+                gr = self._grain_result
+                lines.append("GrainID\tECD_um\tArea_um2\tGOS_deg")
+                for i in range(gr.n_grains):
+                    lines.append(
+                        f"{int(gr.grain_ids[i])}\t{float(gr.grain_ecd_um[i]):.4f}\t"
+                        f"{float(gr.grain_area_um2[i]):.4f}\t{float(gr.grain_gos[i]):.4f}"
+                    )
+            if self._misorientation_data is not None:
+                if lines:
+                    lines.append("")
+                d = self._misorientation_data
+                centers = np.asarray(d["bin_centers"], dtype=np.float64)
+                corr = np.asarray(d["correlated_density"], dtype=np.float64)
+                uncorr = np.asarray(d["uncorrelated_density"], dtype=np.float64)
+                mack = d.get("mackenzie_pdf")
+                mack_arr = np.asarray(mack, dtype=np.float64) if mack is not None else None
+                lines.append("Angle_deg\tCorrelated_PDF\tUncorrelated_PDF\tMackenzie_PDF")
+                for i in range(centers.size):
+                    m_val = (
+                        f"{float(mack_arr[i]):.6f}"
+                        if (mack_arr is not None and i < mack_arr.size)
+                        else ""
+                    )
+                    lines.append(
+                        f"{float(centers[i]):.3f}\t{float(corr[i]):.6f}\t{float(uncorr[i]):.6f}\t{m_val}"
+                    )
+            return self._copy_text_to_clipboard("\n".join(lines), label="尺寸与取向差数据 (TSV)", button=self.btn_copy_stats)
+
+        if self._stats_submode == "boundaries":
+            if self._boundary_result is None:
+                self.status_message.emit("尚无晶界统计数据可复制")
+                return False
+            bs = self._boundary_result.summary_stats()
+            lagb_len = float(bs.get("lagb_length_um", 0.0))
+            hagb_len = float(bs.get("hagb_length_um", 0.0))
+            phase_len = float(bs.get("phase_boundary_length_um", bs.get("phase_length_um", 0.0)))
+            lagb_pct = self._extract_boundary_pct(bs, "lagb")
+            hagb_pct = self._extract_boundary_pct(bs, "hagb")
+            total_len = float(bs.get("total_gb_length_um", bs.get("total_length_um", 1.0)))
+            phase_pct = (phase_len / max(total_len + phase_len, 1e-6)) * 100.0 if phase_len > 0 else 0.0
+
+            lines.append("Boundary_Type\tLength_um\tPercent")
+            lines.append(f"LAGB (2-15 deg)\t{lagb_len:.3f}\t{lagb_pct:.3f}")
+            lines.append(f"HAGB (>15 deg)\t{hagb_len:.3f}\t{hagb_pct:.3f}")
+            lines.append(f"Phase Boundary\t{phase_len:.3f}\t{phase_pct:.3f}")
+            lines.append("")
+            lines.append("CSL_Sigma\tLength_um\tPct_of_HAGB\tPct_of_Total_GB")
+            csl_dict = bs.get("csl", {})
+            for sig in (3, 5, 7, 9, 11, 27):
+                entry = csl_dict.get(sig, {}) if isinstance(csl_dict, dict) else {}
+                c_len = float(entry.get("length_um", 0.0)) if isinstance(entry, dict) else 0.0
+                c_hagb = self._extract_csl_pct(bs, sig)
+                c_tot = float(entry.get("pct_of_total_gb", 0.0)) if isinstance(entry, dict) else 0.0
+                lines.append(f"Sigma{sig}\t{c_len:.3f}\t{c_hagb:.3f}\t{c_tot:.3f}")
+            return self._copy_text_to_clipboard("\n".join(lines), label="晶界与 CSL 数据 (TSV)", button=self.btn_copy_stats)
+
+        # Scalar distribution TSV
+        choice, arr, _color = self._get_active_scalar_array()
+        if arr is None:
+            self.status_message.emit("当前标量尚未计算，无法复制数据")
+            return False
+        vals = arr[np.isfinite(arr)]
+        if vals.size == 0:
+            self.status_message.emit("当前标量无有效数值")
+            return False
+        hist, edges = np.histogram(vals, bins=32, density=True)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        lines.append("Metric\tValue")
+        lines.append(f"Scalar\t{choice}")
+        lines.append(f"Count\t{vals.size}")
+        lines.append(f"Mean\t{float(np.mean(vals)):.6g}")
+        lines.append(f"Median\t{float(np.median(vals)):.6g}")
+        lines.append(f"Std\t{float(np.std(vals)):.6g}")
+        lines.append(f"P90\t{float(np.percentile(vals, 90)):.6g}")
+        lines.append("")
+        lines.append("Bin_Center\tProbability_Density")
+        for c, h in zip(centers, hist):
+            lines.append(f"{float(c):.6g}\t{float(h):.6g}")
+        return self._copy_text_to_clipboard("\n".join(lines), label=f"{choice} 分布数据 (TSV)", button=self.btn_copy_stats)
+
+    def copy_texture_image(self, dpi: int = 240) -> bool:
+        """Copy the active Texture (PF/IPF/ODF) figure to clipboard as high-DPI PNG."""
+        has_data = (
+            (self._texture_submode == "pf" and bool(self._pf_results))
+            or (self._texture_submode == "ipf" and bool(self._ipf_results))
+            or (self._texture_submode == "odf" and bool(self._odf_result and self._odf_result.get("sections")))
+        )
+        if not has_data:
+            self.status_message.emit("请先点击“计算织构”后再复制织构图像")
+            return False
+        labels = {"pf": "极图 (PF)", "ipf": "反极图 (IPF)", "odf": "ODF 截面"}
+        return self._copy_figure_to_clipboard(
+            self.tex_fig,
+            dpi=dpi,
+            label=labels.get(self._texture_submode, "织构图"),
+            button=self.btn_copy_tex,
+        )
+
+    def copy_line_image(self, dpi: int = 240) -> bool:
+        """Copy the Line Profile figure to clipboard as high-DPI PNG."""
+        if not self._line_profile_data or len(self._line_profile_data.get("distance_um", [])) == 0:
+            self.status_message.emit("尚无线扫剖面图像可复制")
+            return False
+        return self._copy_figure_to_clipboard(
+            self.line_fig, dpi=dpi, label="线扫剖面图", button=self.btn_copy_line
+        )
+
+    def copy_line_data_tsv(self) -> bool:
+        """Copy Line Profile sampling data as TSV to clipboard for Origin/Excel."""
+        d = self._line_profile_data
+        if not d or len(d.get("distance_um", [])) == 0:
+            self.status_message.emit("尚无线扫剖面数据可复制")
+            return False
+        dist = d["distance_um"]
+        p2p = d["p2p_deg"]
+        p2o = d["p2o_deg"]
+        bc = d["bc"]
+        phase = d["phase"]
+        euler = d["euler"]
+        lines = ["Distance_um\tP2P_deg\tP2O_deg\tBC\tPhase\tEuler1_deg\tEuler2_deg\tEuler3_deg"]
+        for i in range(len(dist)):
+            p2p_s = f"{float(p2p[i]):.4f}" if np.isfinite(p2p[i]) else ""
+            p2o_s = f"{float(p2o[i]):.4f}" if np.isfinite(p2o[i]) else ""
+            lines.append(
+                f"{float(dist[i]):.4f}\t{p2p_s}\t{p2o_s}\t{float(bc[i]):.2f}\t{int(phase[i])}\t"
+                f"{float(euler[i, 0]):.3f}\t{float(euler[i, 1]):.3f}\t{float(euler[i, 2]):.3f}"
+            )
+        return self._copy_text_to_clipboard("\n".join(lines), label="线扫剖面数据 (TSV)", button=self.btn_copy_line)
+
+    def copy_grain_table_tsv(self) -> bool:
+        """Copy the displayed Grain Table (preserving current sort order) as TSV to clipboard."""
+        nrows = self.grain_table.rowCount()
+        if nrows == 0:
+            self.status_message.emit("尚无晶粒表数据可复制")
+            return False
+        lines = ["ID\tPhase\tArea_um2\tECD_um\tAspectRatio\tGOS_deg\tMeanEuler_deg\tState"]
+        ncols = self.grain_table.columnCount()
+        for r in range(nrows):
+            cells = []
+            for c in range(ncols):
+                item = self.grain_table.item(r, c)
+                cells.append(item.text() if item is not None else "")
+            lines.append("\t".join(cells))
+        return self._copy_text_to_clipboard("\n".join(lines), label=f"晶粒表 ({nrows} 行 TSV)", button=self.btn_copy_grains)
 
     # ------------------------------------------------------------------
     # Public Data & Mode Setters
@@ -369,6 +841,9 @@ class PlotsPanelWidget(QWidget):
         self.combo_tex_phase.blockSignals(False)
 
         self.grain_table.setRowCount(0)
+        self.btn_copy_tex.setEnabled(False)
+        self.btn_copy_line.setEnabled(False)
+        self.btn_copy_grains.setEnabled(False)
         self.btn_export_grains_csv.setEnabled(False)
         self.btn_export_line_csv.setEnabled(False)
         self.render_statistics()
@@ -418,18 +893,28 @@ class PlotsPanelWidget(QWidget):
             self._ipf_results = ipf_results
         if odf_result is not None:
             self._odf_result = odf_result
+        self._update_tex_copy_enabled()
         self.render_texture()
+
+    def _update_tex_copy_enabled(self) -> None:
+        has_any = bool(self._pf_results) or bool(self._ipf_results) or bool(
+            self._odf_result and self._odf_result.get("sections")
+        )
+        self.btn_copy_tex.setEnabled(has_any)
 
     def set_line_profile(self, data: dict[str, Any] | None) -> None:
         self._line_profile_data = data
-        self.btn_export_line_csv.setEnabled(data is not None and len(data.get("distance_um", [])) > 0)
+        has_pts = data is not None and len(data.get("distance_um", [])) > 0
+        self.btn_export_line_csv.setEnabled(has_pts)
+        self.btn_copy_line.setEnabled(has_pts)
         self.render_line_profile()
 
     def set_stats_submode(self, mode: str) -> None:
         self._stats_submode = mode
         if mode in self._stats_buttons:
             self._stats_buttons[mode].setChecked(True)
-        self.combo_scalar_hist.setVisible(mode == "scalar")
+        for key, frame in self._stats_toggle_frames.items():
+            frame.setVisible(key == mode)
         self.render_statistics()
 
     def set_texture_submode(self, mode: str) -> None:
@@ -476,7 +961,6 @@ class PlotsPanelWidget(QWidget):
 
     @staticmethod
     def _extract_boundary_pct(bs: dict[str, Any], kind: str) -> float:
-        # Resilient extraction regardless of slight key naming variations
         for key in (f"{kind}_fraction", f"{kind}_pct", f"{kind}_percent"):
             if key in bs:
                 v = float(bs[key])
@@ -557,13 +1041,18 @@ class PlotsPanelWidget(QWidget):
         aw_ecd = float(stats.get("area_weighted_ecd_um", mean_ecd))
         astm = float(stats.get("astm_g", 0.0))
 
-        ax.axvline(mean_ecd, color="#FACC15", lw=1.6, ls="--", label=f"均值 {mean_ecd:.2f} µm")
-        ax.axvline(aw_ecd, color="#F472B6", lw=1.6, ls="-.", label=f"面积加权 {aw_ecd:.2f} µm")
+        handles = []
+        if self.is_series_visible("ecd_mean"):
+            handles.append(ax.axvline(mean_ecd, color="#FACC15", lw=1.6, ls="--", label=f"均值 {mean_ecd:.2f} µm"))
+        if self.is_series_visible("ecd_aw"):
+            handles.append(ax.axvline(aw_ecd, color="#F472B6", lw=1.6, ls="-.", label=f"面积加权 {aw_ecd:.2f} µm"))
+
         ax.set_title(f"晶粒尺寸分布 (N={stats.get('n_grains', len(ecd))}, ASTM G={astm:.2f})", fontsize=9.8, fontweight="bold")
         ax.set_xlabel("等效圆直径 ECD (µm)", fontsize=8.8)
         ax.set_ylabel("晶粒数", fontsize=8.8)
-        leg = ax.legend(loc="upper right", fontsize=7.8, framealpha=0.90)
-        leg.set_zorder(20)
+        if handles:
+            leg = ax.legend(loc="upper right", fontsize=7.8, framealpha=0.90)
+            leg.set_zorder(20)
 
     def _plot_misorientation(self, ax: Any) -> None:
         pal = self._palette
@@ -584,15 +1073,43 @@ class PlotsPanelWidget(QWidget):
         uncorr = np.asarray(data["uncorrelated_density"], dtype=np.float64)
         mack = data.get("mackenzie_pdf")
 
-        ax.bar(centers, corr, width=widths * 0.88, color="#38BDF8", alpha=0.68, label="相邻点 (Correlated)")
-        ax.plot(centers, uncorr, color="#F59E0B", lw=1.7, marker="o", markersize=2.5, label="非相邻 (Uncorrelated)")
-        if mack is not None:
+        show_corr = self.is_series_visible("misori_corr")
+        show_uncorr = self.is_series_visible("misori_uncorr")
+        show_mack = self.is_series_visible("misori_mackenzie")
+
+        plotted_any = False
+        if show_corr:
+            ax.bar(centers, corr, width=widths * 0.88, color="#38BDF8", alpha=0.68, label="相邻点 (Correlated)")
+            plotted_any = True
+        if show_uncorr:
+            ax.plot(centers, uncorr, color="#F59E0B", lw=1.7, marker="o", markersize=2.5, label="非相邻 (Uncorrelated)")
+            plotted_any = True
+        if show_mack and mack is not None:
             mack_arr = np.asarray(mack, dtype=np.float64)
             if mack_arr.size == centers.size and np.any(mack_arr > 0):
                 ax.plot(centers, mack_arr, color="#F43F5E", lw=1.7, ls="--", label="Mackenzie 随机曲线")
+                plotted_any = True
 
         max_ang = float(data.get("max_angle", 65.0))
         ax.set_xlim(0.0, max(64.0, max_ang + 1.5))
+
+        if not plotted_any:
+            ax.text(
+                0.5,
+                0.5,
+                "所有曲线已隐藏（勾选上方复选框恢复显示）",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                fontsize=8.8,
+                color=pal.text_muted,
+            )
+            return
+
+        ax.relim()
+        ax.autoscale_view(scalex=False, scaley=True)
+        _, y_hi = ax.get_ylim()
+        ax.set_ylim(0.0, max(y_hi * 1.12, 1e-4))
         leg = ax.legend(loc="upper left", fontsize=7.6, framealpha=0.90)
         leg.set_zorder(20)
 
@@ -600,6 +1117,7 @@ class PlotsPanelWidget(QWidget):
         pal = self._palette
         style_matplotlib_axes(ax, pal, grid=True)
         ax.set_title("晶界类型占比 (LAGB / HAGB / 相界)", fontsize=9.8, fontweight="bold")
+        ax.set_ylabel("长度占比 (%)", fontsize=8.8)
 
         if self._boundary_result is None:
             ax.text(0.5, 0.5, "等待晶界分析...", transform=ax.transAxes, ha="center", va="center", color=pal.text_muted)
@@ -612,64 +1130,88 @@ class PlotsPanelWidget(QWidget):
         total_len = float(bs.get("total_gb_length_um", bs.get("total_length_um", 1.0)))
         phase_pct = (phase_len / max(total_len + phase_len, 1e-6)) * 100.0 if phase_len > 0 else 0.0
 
-        labels = ["LAGB\n(2–15°)", "HAGB\n(>15°)", "相界\n(Phase)"]
-        vals = [lagb, hagb, phase_pct]
-        colors = ["#EAB308", "#38BDF8", "#22D3EE"]
+        entries = [
+            ("gb_lagb", "LAGB\n(2–15°)", lagb, "#EAB308"),
+            ("gb_hagb", "HAGB\n(>15°)", hagb, "#38BDF8"),
+            ("gb_phase", "相界\n(Phase)", phase_pct, "#22D3EE"),
+        ]
+        visible = [(lbl, val, col) for key, lbl, val, col in entries if self.is_series_visible(key)]
+        if not visible:
+            ax.set_xticks([])
+            ax.set_ylim(0, 100)
+            ax.text(0.5, 0.5, "所有晶界类别已隐藏", transform=ax.transAxes, ha="center", va="center", color=pal.text_muted)
+            return
+
+        labels = [v[0] for v in visible]
+        vals = [v[1] for v in visible]
+        colors = [v[2] for v in visible]
         bars = ax.bar(labels, vals, color=colors, width=0.52, edgecolor=pal.mpl_fig_bg)
-        ax.set_ylabel("长度占比 (%)", fontsize=8.8)
-        ax.set_ylim(0, max(105.0, max(vals) * 1.18))
+        ymax = max(105.0, max(vals) * 1.18) if vals else 105.0
+        ax.set_ylim(0, ymax)
         for b, v in zip(bars, vals):
-            ax.text(b.get_x() + b.get_width() * 0.5, v + 1.8, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=pal.mpl_text)
+            ax.text(b.get_x() + b.get_width() * 0.5, v + ymax * 0.018, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=pal.mpl_text)
 
     def _plot_csl_bars(self, ax: Any) -> None:
         pal = self._palette
         style_matplotlib_axes(ax, pal, grid=True)
         ax.set_title("特殊重合位置点阵晶界 CSL 占比 (占 HAGB %)", fontsize=9.8, fontweight="bold")
+        ax.set_ylabel("占 HAGB 比例 (%)", fontsize=8.8)
 
         if self._boundary_result is None:
             ax.text(0.5, 0.5, "等待 CSL 分析...", transform=ax.transAxes, ha="center", va="center", color=pal.text_muted)
             return
 
         bs = self._boundary_result.summary_stats()
-        sigmas = [3, 5, 7, 9, 11, 27]
-        vals = [self._extract_csl_pct(bs, s) for s in sigmas]
-        labels = [f"Σ{s}" for s in sigmas]
-        colors = ["#FF2A5F", "#A855F7", "#FB923C", "#06B6D4", "#EC4899", "#84CC16"]
+        csl_specs = [
+            (3, "#FF2A5F"),
+            (5, "#A855F7"),
+            (7, "#FB923C"),
+            (9, "#06B6D4"),
+            (11, "#EC4899"),
+            (27, "#84CC16"),
+        ]
+        visible = [
+            (f"Σ{sig}", self._extract_csl_pct(bs, sig), col)
+            for sig, col in csl_specs
+            if self.is_series_visible(f"csl_{sig}")
+        ]
+        if not visible:
+            ax.set_xticks([])
+            ax.set_ylim(0, 10)
+            ax.text(0.5, 0.5, "所有 CSL 类别已隐藏", transform=ax.transAxes, ha="center", va="center", color=pal.text_muted)
+            return
 
+        labels = [v[0] for v in visible]
+        vals = [v[1] for v in visible]
+        colors = [v[2] for v in visible]
         bars = ax.bar(labels, vals, color=colors, width=0.58, edgecolor=pal.mpl_fig_bg)
-        ax.set_ylabel("占 HAGB 比例 (%)", fontsize=8.8)
-        ymax = max(10.0, max(vals) * 1.25)
+        ymax = max(10.0, max(vals) * 1.25) if vals else 10.0
         ax.set_ylim(0, ymax)
         for b, v in zip(bars, vals):
             ax.text(b.get_x() + b.get_width() * 0.5, v + ymax * 0.025, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.0, color=pal.mpl_text)
 
+    def _get_active_scalar_array(self) -> tuple[str, np.ndarray | None, str]:
+        choice = self.combo_scalar_hist.currentText()
+        if choice.startswith("KAM") and self._kam_map is not None:
+            return choice, self._kam_map, "#22D3EE"
+        if choice.startswith("GOS") and self._grain_result is not None:
+            return choice, self._grain_result.grain_gos, "#34D399"
+        if choice.startswith("GROD") and self._grain_result is not None:
+            return choice, self._grain_result.grod_map, "#A855F7"
+        if choice.startswith("Schmid") and self._schmid_result is not None:
+            return choice, self._schmid_result.schmid_map, "#F97316"
+        if choice.startswith("GND") and self._gnd_map is not None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                arr = np.where(np.isfinite(self._gnd_map) & (self._gnd_map > 0), np.log10(self._gnd_map), np.nan)
+            return choice, arr, "#F43F5E"
+        if choice.startswith("MAD") and self._dataset is not None:
+            return choice, np.where(self._dataset.indexed_mask, self._dataset.mad, np.nan), "#EAB308"
+        return choice, None, "#38BDF8"
+
     def _plot_scalar_distribution(self, ax: Any) -> None:
         pal = self._palette
         style_matplotlib_axes(ax, pal, grid=True)
-        choice = self.combo_scalar_hist.currentText()
-
-        arr: np.ndarray | None = None
-        xlabel = choice
-        color = "#38BDF8"
-        if choice.startswith("KAM") and self._kam_map is not None:
-            arr = self._kam_map
-            color = "#22D3EE"
-        elif choice.startswith("GOS") and self._grain_result is not None:
-            arr = self._grain_result.grain_gos
-            color = "#34D399"
-        elif choice.startswith("GROD") and self._grain_result is not None:
-            arr = self._grain_result.grod_map
-            color = "#A855F7"
-        elif choice.startswith("Schmid") and self._schmid_result is not None:
-            arr = self._schmid_result.schmid_map
-            color = "#F97316"
-        elif choice.startswith("GND") and self._gnd_map is not None:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                arr = np.where(np.isfinite(self._gnd_map) & (self._gnd_map > 0), np.log10(self._gnd_map), np.nan)
-            color = "#F43F5E"
-        elif choice.startswith("MAD") and self._dataset is not None:
-            arr = np.where(self._dataset.indexed_mask, self._dataset.mad, np.nan)
-            color = "#EAB308"
+        choice, arr, color = self._get_active_scalar_array()
 
         if arr is None:
             ax.set_title(f"{choice} 分布统计", fontsize=10, fontweight="bold")
@@ -686,14 +1228,29 @@ class PlotsPanelWidget(QWidget):
         mean_v = float(np.mean(vals))
         med_v = float(np.median(vals))
         p90_v = float(np.percentile(vals, 90))
-        ax.axvline(mean_v, color="#FACC15", lw=1.7, ls="--", label=f"均值: {mean_v:.3g}")
-        ax.axvline(med_v, color="#FFFFFF" if pal.is_dark else "#0F172A", lw=1.4, ls=":", label=f"中位数: {med_v:.3g}")
-        ax.axvline(p90_v, color="#F43F5E", lw=1.4, ls="-.", label=f"P90: {p90_v:.3g}")
+
+        handles = []
+        if self.is_series_visible("scalar_mean"):
+            handles.append(ax.axvline(mean_v, color="#FACC15", lw=1.7, ls="--", label=f"均值: {mean_v:.3g}"))
+        if self.is_series_visible("scalar_median"):
+            handles.append(
+                ax.axvline(
+                    med_v,
+                    color="#FFFFFF" if pal.is_dark else "#0F172A",
+                    lw=1.4,
+                    ls=":",
+                    label=f"中位数: {med_v:.3g}",
+                )
+            )
+        if self.is_series_visible("scalar_p90"):
+            handles.append(ax.axvline(p90_v, color="#F43F5E", lw=1.4, ls="-.", label=f"P90: {p90_v:.3g}"))
+
         ax.set_title(f"{choice} 概率密度分布 (N={vals.size:,})", fontsize=10, fontweight="bold")
-        ax.set_xlabel(xlabel, fontsize=9)
+        ax.set_xlabel(choice, fontsize=9)
         ax.set_ylabel("概率密度", fontsize=9)
-        leg = ax.legend(loc="upper right", fontsize=8.2, framealpha=0.90)
-        leg.set_zorder(20)
+        if handles:
+            leg = ax.legend(loc="upper right", fontsize=8.2, framealpha=0.90)
+            leg.set_zorder(20)
 
     # ------------------------------------------------------------------
     # Render Tab 2: Texture (PF / IPF / ODF)
@@ -735,13 +1292,15 @@ class PlotsPanelWidget(QWidget):
         norm = Normalize(vmin=0.0, vmax=global_max)
         theta = np.linspace(0.0, 2.0 * np.pi, 180)
         cx, cy = np.cos(theta), np.sin(theta)
+        show_contours = self.is_series_visible("tex_contour_lines")
+        show_guides = self.is_series_visible("tex_guides")
 
         phase_name = self._pf_results[0].get("phase_name", "")
         proj = self._pf_results[0].get("projection", "equal_area")
         proj_cn = "等面积" if proj == "equal_area" else "赤平投影"
         fig.text(
             0.5,
-            0.84,
+            0.85,
             f"极图 PF — {phase_name}\n({proj_cn}, Max = {global_max:.2f} MUD)",
             ha="center",
             va="center",
@@ -773,14 +1332,23 @@ class PlotsPanelWidget(QWidget):
                 mud = np.asarray(res["mud_grid"])
                 levels = np.linspace(0.0, global_max, 14)
                 ax.contourf(gx, gy, mud, levels=levels, cmap=cmap, norm=norm, extend="max")
-                ax.contour(gx, gy, mud, levels=levels[::2], colors="#0F172A" if not pal.is_dark else "#FFFFFF", linewidths=0.35, alpha=0.38)
+                if show_contours:
+                    ax.contour(
+                        gx,
+                        gy,
+                        mud,
+                        levels=levels[::2],
+                        colors="#0F172A" if not pal.is_dark else "#FFFFFF",
+                        linewidths=0.35,
+                        alpha=0.38,
+                    )
 
-            # Unit circle & reference crosshairs (above contours/scatter)
             ax.plot(cx, cy, color=pal.mpl_text, lw=1.15, zorder=10)
-            ax.plot([-1.0, 1.0], [0.0, 0.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
-            ax.plot([0.0, 0.0], [-1.0, 1.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
-            ax.text(1.06, 0.0, "RD", color=pal.text_secondary, fontsize=7.5, va="center", ha="left", zorder=11)
-            ax.text(0.0, 1.06, "TD", color=pal.text_secondary, fontsize=7.5, va="bottom", ha="center", zorder=11)
+            if show_guides:
+                ax.plot([-1.0, 1.0], [0.0, 0.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
+                ax.plot([0.0, 0.0], [-1.0, 1.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
+                ax.text(1.06, 0.0, "RD", color=pal.text_secondary, fontsize=7.5, va="center", ha="left", zorder=11)
+                ax.text(0.0, 1.06, "TD", color=pal.text_secondary, fontsize=7.5, va="bottom", ha="center", zorder=11)
 
             lbl = str(res.get("hkl_label", res.get("hkl", "")))
             ax.set_title(lbl, fontsize=10, fontweight="bold", color=pal.mpl_text, pad=8)
@@ -805,11 +1373,13 @@ class PlotsPanelWidget(QWidget):
         global_max = max(global_max, 1.2)
         cmap = matplotlib.colormaps["turbo"]
         norm = Normalize(vmin=0.0, vmax=global_max)
+        show_contours = self.is_series_visible("tex_contour_lines")
+        show_guides = self.is_series_visible("tex_guides")
 
         phase_name = self._ipf_results[0].get("phase_name", "")
         fig.text(
             0.5,
-            0.84,
+            0.85,
             f"反极图 IPF — {phase_name}\n(Max = {global_max:.2f} MUD)",
             ha="center",
             va="center",
@@ -843,7 +1413,16 @@ class PlotsPanelWidget(QWidget):
                 mud = np.asarray(res["mud_grid"])
                 levels = np.linspace(0.0, global_max, 14)
                 ax.contourf(gx, gy, mud, levels=levels, cmap=cmap, norm=norm, extend="max")
-                ax.contour(gx, gy, mud, levels=levels[::2], colors="#0F172A" if not pal.is_dark else "#FFFFFF", linewidths=0.35, alpha=0.38)
+                if show_contours:
+                    ax.contour(
+                        gx,
+                        gy,
+                        mud,
+                        levels=levels[::2],
+                        colors="#0F172A" if not pal.is_dark else "#FFFFFF",
+                        linewidths=0.35,
+                        alpha=0.38,
+                    )
 
             ax.plot(bx, by, color=pal.mpl_text, lw=1.25, zorder=10)
 
@@ -853,17 +1432,18 @@ class PlotsPanelWidget(QWidget):
             ax.set_xlim(xmin - 0.14 * span, xmax + 0.14 * span)
             ax.set_ylim(ymin - 0.24 * span, ymax + 0.24 * span)
 
-            ymid = 0.5 * (ymin + ymax)
-            xmid = 0.5 * (xmin + xmax)
-            for vx, vy, vlbl in res.get("vertices", []):
-                fx, fy = float(vx), float(vy)
-                if fy > ymid:
-                    tx, ty, ha, va = fx, fy + span * 0.07, "center", "bottom"
-                elif fx < xmid:
-                    tx, ty, ha, va = fx, fy - span * 0.08, "left", "top"
-                else:
-                    tx, ty, ha, va = fx, fy - span * 0.08, "right", "top"
-                ax.text(tx, ty, str(vlbl), color=pal.mpl_text, fontsize=7.2, fontweight="bold", ha=ha, va=va, zorder=11)
+            if show_guides:
+                ymid = 0.5 * (ymin + ymax)
+                xmid = 0.5 * (xmin + xmax)
+                for vx, vy, vlbl in res.get("vertices", []):
+                    fx, fy = float(vx), float(vy)
+                    if fy > ymid:
+                        tx, ty, ha, va = fx, fy + span * 0.07, "center", "bottom"
+                    elif fx < xmid:
+                        tx, ty, ha, va = fx, fy - span * 0.08, "left", "top"
+                    else:
+                        tx, ty, ha, va = fx, fy - span * 0.08, "right", "top"
+                    ax.text(tx, ty, str(vlbl), color=pal.mpl_text, fontsize=7.2, fontweight="bold", ha=ha, va=va, zorder=11)
 
             rdir = str(res.get("ref_dir", ""))
             ax.set_title(dir_names.get(rdir, rdir), fontsize=9.5, fontweight="bold", color=pal.mpl_text, pad=10)
@@ -888,14 +1468,15 @@ class PlotsPanelWidget(QWidget):
         Phi = np.asarray(res["Phi_deg"], dtype=np.float64)
         sections: dict[float, np.ndarray] = res["sections"]
         sec_keys = sorted(sections.keys())
-        n = len(sec_keys)
         global_max = max(float(res.get("max_mud", 1.0)), 1.5)
         cmap = matplotlib.colormaps["turbo"]
         norm = Normalize(vmin=0.0, vmax=global_max)
+        show_contours = self.is_series_visible("tex_contour_lines")
+        show_guides = self.is_series_visible("tex_guides")
 
         fig.text(
             0.5,
-            0.84,
+            0.85,
             f"ODF 截面 — {res.get('phase_name', '')}\n(Bunge φ₂ 切片, Max = {global_max:.2f} MUD)",
             ha="center",
             va="center",
@@ -916,7 +1497,19 @@ class PlotsPanelWidget(QWidget):
             grid_vals = np.asarray(sections[phi2_val], dtype=np.float64)
             levels = np.linspace(0.0, global_max, 14)
             ax.contourf(P1, PP, grid_vals, levels=levels, cmap=cmap, norm=norm, extend="max")
-            ax.contour(P1, PP, grid_vals, levels=levels[::2], colors="#FFFFFF" if pal.is_dark else "#0F172A", linewidths=0.35, alpha=0.45)
+            if show_contours:
+                ax.contour(
+                    P1,
+                    PP,
+                    grid_vals,
+                    levels=levels[::2],
+                    colors="#FFFFFF" if pal.is_dark else "#0F172A",
+                    linewidths=0.35,
+                    alpha=0.45,
+                )
+            if show_guides:
+                ax.axvline(45.0, color="#FFFFFF" if pal.is_dark else "#0F172A", lw=0.5, ls=":", alpha=0.40, zorder=8)
+                ax.axhline(45.0, color="#FFFFFF" if pal.is_dark else "#0F172A", lw=0.5, ls=":", alpha=0.40, zorder=8)
 
             ax.set_xlim(float(phi1.min()), float(phi1.max()))
             ax.set_ylim(float(Phi.max()), float(Phi.min()))  # Bunge convention: Phi=0 at top
@@ -973,22 +1566,71 @@ class PlotsPanelWidget(QWidget):
         max_p2p = float(np.nanmax(p2p)) if np.any(np.isfinite(p2p)) else 0.0
         max_p2o = float(np.nanmax(p2o)) if np.any(np.isfinite(p2o)) else 0.0
         self.lbl_line_info.setText(
-            f"总长度: {dist[-1]:.2f} µm ({len(dist)} 采样点) | 最大点对点: {max_p2p:.1f}° | 最大累积: {max_p2o:.1f}°"
+            f"长度 {dist[-1]:.1f} µm ({len(dist)}点) | 最大 P2P {max_p2p:.1f}° | P2O {max_p2o:.1f}°"
         )
 
-        ax = fig.add_axes([0.13, 0.12, 0.73, 0.74])
+        show_p2p = self.is_series_visible("line_p2p")
+        show_p2o = self.is_series_visible("line_p2o")
+        show_bc = self.is_series_visible("line_bc")
+        show_s3 = self.is_series_visible("line_sigma3")
+        has_misori = show_p2p or show_p2o
+
+        # All curves hidden -> clean muted placeholder
+        if not has_misori and not show_bc:
+            ax = fig.add_axes([0.13, 0.12, 0.80, 0.74])
+            style_matplotlib_axes(ax, pal, grid=False)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.text(
+                0.5,
+                0.5,
+                "所有线扫曲线已隐藏\n勾选上方复选框恢复显示",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                color=pal.text_muted,
+                fontsize=9.2,
+            )
+            self.line_canvas.draw_idle()
+            return
+
+        # Only BC visible -> render cleanly directly on primary axes
+        if not has_misori and show_bc:
+            ax = fig.add_axes([0.14, 0.12, 0.81, 0.74])
+            style_matplotlib_axes(ax, pal, grid=True)
+            l3 = ax.plot(dist, bc, color="#94A3B8", lw=1.5, label="带衬度 (BC)", zorder=5)
+            bc_min = float(np.nanmin(bc)) if np.any(np.isfinite(bc)) else 0.0
+            ax.fill_between(dist, bc, bc_min, color="#94A3B8", alpha=0.14, zorder=3)
+            ax.set_xlabel("沿剖面线距离 (µm)", fontsize=9.0)
+            ax.set_ylabel("带衬度 BC", fontsize=9.0, color=pal.mpl_text)
+            ax.set_xlim(0.0, max(float(dist[-1]), 1e-3))
+            leg = ax.legend(l3, [l3[0].get_label()], loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=1, fontsize=7.8, framealpha=0.90)
+            leg.set_zorder(20)
+            self.line_canvas.draw_idle()
+            return
+
+        # At least one misorientation curve visible; expand width when BC is hidden
+        ax_width = 0.73 if show_bc else 0.82
+        ax = fig.add_axes([0.13, 0.12, ax_width, 0.74])
         style_matplotlib_axes(ax, pal, grid=True)
 
-        l1 = ax.plot(dist, p2p, color="#38BDF8", lw=1.7, label="点对点取向差 (P2P)", zorder=6)
-        l2 = ax.plot(dist, p2o, color="#F59E0B", lw=1.6, ls="--", label="相对起点取向差 (P2O)", zorder=7)
+        lines = []
+        vis_max = 0.0
+        if show_p2p:
+            lines.extend(ax.plot(dist, p2p, color="#38BDF8", lw=1.7, label="点对点取向差 (P2P)", zorder=6))
+            vis_max = max(vis_max, max_p2p)
+        if show_p2o:
+            lines.extend(ax.plot(dist, p2o, color="#F59E0B", lw=1.6, ls="--", label="相对起点取向差 (P2O)", zorder=7))
+            vis_max = max(vis_max, max_p2o)
+
         ax.set_xlabel("沿剖面线距离 (µm)", fontsize=9.0)
         ax.set_ylabel("取向差角 (°)", fontsize=9.0, color=pal.mpl_text)
         ax.set_xlim(0.0, max(float(dist[-1]), 1e-3))
-        ymax = max(15.0, min(68.0, max(max_p2p, max_p2o) * 1.15))
-        ax.set_ylim(0.0, ymax)
+        ymax = max(12.0, min(68.0, vis_max * 1.15))
 
-        # Reference Σ3 line if data crosses ~60 deg
-        if max_p2p >= 50.0 or max_p2o >= 50.0:
+        # Reference Σ3 line if enabled and visible curves approach 60 deg
+        if show_s3 and vis_max >= 50.0:
+            ymax = max(ymax, 65.5)
             ax.axhline(60.0, color="#FF2A5F", lw=0.95, ls=":", alpha=0.85, zorder=8)
             ax.text(
                 dist[-1] * 0.94,
@@ -1002,27 +1644,31 @@ class PlotsPanelWidget(QWidget):
                 zorder=15,
                 bbox={"facecolor": pal.mpl_ax_bg, "edgecolor": "none", "alpha": 0.85, "pad": 1.4},
             )
+        ax.set_ylim(0.0, ymax)
 
-        ax2 = ax.twinx()
-        ax2.spines["right"].set_color(pal.mpl_spine)
-        ax2.spines["top"].set_visible(False)
-        ax2.spines["left"].set_visible(False)
-        ax2.spines["bottom"].set_visible(False)
-        l3 = ax2.plot(dist, bc, color="#94A3B8", lw=1.1, alpha=0.65, label="带衬度 (BC)", zorder=3)
-        ax2.fill_between(dist, bc, np.nanmin(bc) if np.any(np.isfinite(bc)) else 0, color="#94A3B8", alpha=0.10, zorder=2)
-        ax2.set_ylabel("带衬度 BC", fontsize=8.8, color="#94A3B8")
-        ax2.tick_params(axis="y", colors="#94A3B8", labelsize=8.0)
+        if show_bc:
+            ax2 = ax.twinx()
+            ax2.spines["right"].set_color(pal.mpl_spine)
+            ax2.spines["top"].set_visible(False)
+            ax2.spines["left"].set_visible(False)
+            ax2.spines["bottom"].set_visible(False)
+            l3 = ax2.plot(dist, bc, color="#94A3B8", lw=1.1, alpha=0.65, label="带衬度 (BC)", zorder=3)
+            bc_min = float(np.nanmin(bc)) if np.any(np.isfinite(bc)) else 0.0
+            ax2.fill_between(dist, bc, bc_min, color="#94A3B8", alpha=0.10, zorder=2)
+            ax2.set_ylabel("带衬度 BC", fontsize=8.8, color="#94A3B8")
+            ax2.tick_params(axis="y", colors="#94A3B8", labelsize=8.0)
 
-        # Keep primary misorientation axes (P2P/P2O, Σ3 badge, legend) strictly above secondary BC axes
-        ax2.set_zorder(1)
-        ax2.patch.set_visible(True)
-        ax2.patch.set_facecolor(pal.mpl_ax_bg)
-        ax.set_zorder(2)
-        ax.patch.set_visible(False)
+            # Keep primary misorientation axes (P2P/P2O, Σ3 badge, legend) strictly above secondary BC axes
+            ax2.set_zorder(1)
+            ax2.patch.set_visible(True)
+            ax2.patch.set_facecolor(pal.mpl_ax_bg)
+            ax.set_zorder(2)
+            ax.patch.set_visible(False)
+            lines.extend(l3)
 
-        lines = l1 + l2 + l3
         labels = [ln.get_label() for ln in lines]
-        leg = ax.legend(lines, labels, loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=2, fontsize=7.8, framealpha=0.90)
+        ncol = min(2, max(1, len(lines)))
+        leg = ax.legend(lines, labels, loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=ncol, fontsize=7.8, framealpha=0.90)
         leg.set_zorder(20)
         self.line_canvas.draw_idle()
 
@@ -1037,6 +1683,7 @@ class PlotsPanelWidget(QWidget):
 
         if gr is None or ds is None or gr.n_grains == 0:
             self.lbl_grain_summary.setText("尚无晶粒数据")
+            self.btn_copy_grains.setEnabled(False)
             self.btn_export_grains_csv.setEnabled(False)
             self.grain_table.setSortingEnabled(True)
             return
@@ -1088,7 +1735,8 @@ class PlotsPanelWidget(QWidget):
 
         self.grain_table.setSortingEnabled(True)
         self.grain_table.sortItems(2, Qt.SortOrder.DescendingOrder)
-        self.lbl_grain_summary.setText(f"共 {n} 个晶粒（点击表头排序，点击行高亮地图晶粒）")
+        self.lbl_grain_summary.setText(f"共 {n} 个晶粒（点击表头排序，点击行高亮）")
+        self.btn_copy_grains.setEnabled(True)
         self.btn_export_grains_csv.setEnabled(True)
 
     def _on_grain_row_selected(self) -> None:

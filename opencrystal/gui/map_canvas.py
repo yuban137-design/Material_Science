@@ -119,6 +119,16 @@ def _extract_mask_outline_segments(mask: np.ndarray) -> np.ndarray:
     return np.concatenate(segs, axis=0)
 
 
+HUD_NAMES: tuple[str, ...] = ("scalebar", "triad", "ipf_key", "legend", "colorbar")
+_HUD_DEFAULT_SIZES: dict[str, tuple[float, float]] = {
+    "scalebar": (0.20, 0.072),
+    "triad": (0.115, 0.125),
+    "ipf_key": (0.235, 0.25),
+    "legend": (0.275, 0.16),
+    "colorbar": (0.70, 0.025),
+}
+
+
 class MapCanvasWidget(QWidget):
     """High-DPI interactive EBSD map viewport with overlays, annotations, and tools."""
 
@@ -159,6 +169,16 @@ class MapCanvasWidget(QWidget):
         self._selected_grain_id: int | None = None
         self._line_coords: tuple[float, float, float, float] | None = None
 
+        # Movable HUD element state (None = default corner/bottom position)
+        self._hud_positions: dict[str, tuple[float, float] | None] = {k: None for k in HUD_NAMES}
+        self._hud_rects: dict[str, tuple[float, float, float, float]] = {}
+        self._dragging_hud: str | None = None
+        self._hud_drag_start_px: tuple[float, float] | None = None
+        self._hud_drag_start_pos: tuple[float, float] | None = None
+        self._hud_ghost: Any = None
+        self._cbar_bg_patch: Any = None
+        self._hovering_hud: bool = False
+
         # Drag interaction state
         self._panning: bool = False
         self._pan_start_px: tuple[float, float] | None = None
@@ -181,17 +201,17 @@ class MapCanvasWidget(QWidget):
         bar = QFrame()
         bar.setObjectName("PanelContainer")
         bar_lay = QHBoxLayout(bar)
-        bar_lay.setContentsMargins(8, 5, 8, 5)
-        bar_lay.setSpacing(5)
+        bar_lay.setContentsMargins(6, 5, 6, 5)
+        bar_lay.setSpacing(4)
 
         self._tool_group = QButtonGroup(self)
         self._tool_group.setExclusive(True)
 
         tools = [
             ("inspect", "点查询", "点击地图任意像素，查看欧拉角、米勒指数、3D晶胞与晶粒属性"),
-            ("line", "线扫剖面", "按住左键拖拽绘制剖面线，分析点对点/点对起点取向差"),
-            ("crop", "矩形裁剪", "按住左键框选感兴趣区域 (ROI) 裁剪数据集"),
-            ("pan", "平移视图", "按住左键平移地图（任意模式下均可用滚轮缩放、中键/右键平移）"),
+            ("line", "线扫", "线扫剖面：按住左键拖拽绘制剖面线，分析点对点/点对起点取向差"),
+            ("crop", "裁剪", "矩形裁剪：按住左键框选感兴趣区域 (ROI) 裁剪数据集"),
+            ("pan", "平移", "平移视图：按住左键平移地图（任意模式下均可用滚轮缩放、中键/右键平移）"),
         ]
         self._tool_buttons: dict[str, QToolButton] = {}
         for key, label, tip in tools:
@@ -212,16 +232,22 @@ class MapCanvasWidget(QWidget):
         bar_lay.addWidget(sep)
 
         btn_fit = QToolButton()
-        btn_fit.setText("适配视图")
-        btn_fit.setToolTip("重置缩放与平移，使完整地图适配视口")
+        btn_fit.setText("适配")
+        btn_fit.setToolTip("适配视图：重置缩放与平移，使完整地图适配视口 (F)")
         btn_fit.clicked.connect(self.fit_to_view)
         bar_lay.addWidget(btn_fit)
 
         btn_clear_mark = QToolButton()
-        btn_clear_mark.setText("清除标记")
+        btn_clear_mark.setText("清标记")
         btn_clear_mark.setToolTip("清除点查询十字标、高亮晶粒与线扫线段")
         btn_clear_mark.clicked.connect(self.clear_markers)
         bar_lay.addWidget(btn_clear_mark)
+
+        self.btn_reset_hud = QToolButton()
+        self.btn_reset_hud.setText("重置标注")
+        self.btn_reset_hud.setToolTip("恢复比例尺、色条/色键、图例与坐标轴的默认位置")
+        self.btn_reset_hud.clicked.connect(self.reset_hud_positions)
+        bar_lay.addWidget(self.btn_reset_hud)
 
         bar_lay.addStretch(1)
 
@@ -406,6 +432,77 @@ class MapCanvasWidget(QWidget):
 
     def set_readout_text(self, text: str) -> None:
         self.lbl_readout.setText(text)
+
+    # ------------------------------------------------------------------
+    # Movable HUD Element API & Hit Testing
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _clamp_hud_position(name: str, x: float, y: float, w: float, h: float) -> tuple[float, float]:
+        if name == "colorbar":
+            cx = float(np.clip(x, 0.04, max(0.04, 1.0 - w - 0.04)))
+            cy = float(np.clip(y, 0.04, max(0.04, 0.92 - h)))
+            return (cx, cy)
+        pad = 0.008
+        cx = float(np.clip(x, pad, max(pad, 1.0 - w - pad)))
+        cy = float(np.clip(y, pad, max(pad, 1.0 - h - pad)))
+        return (cx, cy)
+
+    def set_hud_position(self, name: str, x: float, y: float) -> None:
+        """Set custom normalized position for a movable HUD element ('scalebar', 'triad', 'ipf_key', 'legend', 'colorbar')."""
+        if name not in HUD_NAMES:
+            raise ValueError(f"Unknown HUD element '{name}'. Expected one of {HUD_NAMES}")
+        rect = self._hud_rects.get(name)
+        w, h = (rect[2], rect[3]) if rect is not None else _HUD_DEFAULT_SIZES[name]
+        self._hud_positions[name] = self._clamp_hud_position(name, float(x), float(y), w, h)
+        self.render()
+
+    def get_hud_position(self, name: str) -> tuple[float, float] | None:
+        """Return custom normalized (x, y) position for a HUD element, or None if using default layout."""
+        if name not in HUD_NAMES:
+            raise ValueError(f"Unknown HUD element '{name}'. Expected one of {HUD_NAMES}")
+        return self._hud_positions.get(name)
+
+    def reset_hud_positions(self) -> None:
+        """Reset all movable HUD annotations back to their default corner/bottom positions."""
+        for k in HUD_NAMES:
+            self._hud_positions[k] = None
+        self.render()
+
+    def hud_hit_test(self, display_x: float, display_y: float) -> str | None:
+        """Return the topmost movable HUD element name under display pixel coordinates, or None."""
+        if self._dataset is None or not self._hud_rects:
+            return None
+
+        # Ensure axes aspect position is up-to-date even before first paint in headless runs
+        if self._ax is not None:
+            try:
+                self._ax.apply_aspect()
+            except Exception:
+                pass
+
+        for name in ("ipf_key", "colorbar", "legend", "scalebar", "triad"):
+            rect = self._hud_rects.get(name)
+            if rect is None:
+                continue
+            rx, ry, rw, rh = rect
+            if name == "colorbar":
+                pts = self.figure.transFigure.transform(
+                    np.array([[rx, ry], [rx + rw, ry + rh]], dtype=np.float64)
+                )
+                px0, py0 = float(pts[0, 0]) - 8.0, float(pts[0, 1]) - 28.0
+                px1, py1 = float(pts[1, 0]) + 8.0, float(pts[1, 1]) + 6.0
+            else:
+                if self._ax is None:
+                    continue
+                pts = self._ax.transAxes.transform(
+                    np.array([[rx, ry], [rx + rw, ry + rh]], dtype=np.float64)
+                )
+                px0, py0 = float(pts[0, 0]) - 4.0, float(pts[0, 1]) - 4.0
+                px1, py1 = float(pts[1, 0]) + 4.0, float(pts[1, 1]) + 4.0
+
+            if px0 <= display_x <= px1 and py0 <= display_y <= py1:
+                return name
+        return None
 
     # ------------------------------------------------------------------
     # Image composition helpers
@@ -703,6 +800,9 @@ class MapCanvasWidget(QWidget):
         if fig is self.figure:
             self._cax = None
             self._key_ax = None
+            self._cbar_bg_patch = None
+            self._hud_rects.clear()
+            self._hud_ghost = None
 
         is_scalar = bool(meta["is_scalar"])
         has_cbar = is_scalar and include_key and meta["cmap"] is not None
@@ -804,23 +904,55 @@ class MapCanvasWidget(QWidget):
         if include_key and meta["legend_items"]:
             self._draw_discrete_legend(ax, meta["legend_items"])
 
-        # Horizontal Colorbar (bottom) for scalar maps
+        # Horizontal Colorbar (bottom default, freely movable in figure coordinates)
         if has_cbar:
-            cax = fig.add_axes([0.15, 0.072, 0.70, 0.025], zorder=30)
+            cw, ch = 0.70, 0.025
+            custom_cb = self._hud_positions.get("colorbar")
+            if custom_cb is not None:
+                cx, cy = self._clamp_hud_position("colorbar", custom_cb[0], custom_cb[1], cw, ch)
+            else:
+                cx, cy = 0.15, 0.072
+
+            over_map = cy > 0.13
+            cbar_bg = None
+            if over_map:
+                # Translucent dark pill behind colorbar when dragged over map so ticks & unit label stay crisp
+                cbar_bg = FancyBboxPatch(
+                    (cx - 0.028, cy - 0.056),
+                    cw + 0.056,
+                    ch + 0.070,
+                    boxstyle="round,pad=0.004,rounding_size=0.012",
+                    transform=fig.transFigure,
+                    facecolor=(0.06, 0.09, 0.14, 0.88),
+                    edgecolor=(0.45, 0.58, 0.75, 0.60),
+                    linewidth=0.85,
+                    zorder=29,
+                )
+                fig.patches.append(cbar_bg)
+
+            cax = fig.add_axes([cx, cy, cw, ch], zorder=30)
             sm = cm.ScalarMappable(norm=meta["norm"], cmap=meta["cmap"])
             sm.set_array([])
             cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
-            cb.outline.set_edgecolor(pal.mpl_spine)
+            cb.outline.set_edgecolor("#94A3B8" if over_map else pal.mpl_spine)
             cb.outline.set_linewidth(0.8)
-            cb.ax.tick_params(colors=pal.text_secondary, labelsize=8.5, length=3, pad=2)
+            tick_col = "#E2E8F0" if over_map else pal.text_secondary
+            lbl_col = "#F8FAFC" if over_map else pal.mpl_text
+            cb.ax.tick_params(colors=tick_col, labelsize=8.5, length=3, pad=2)
             unit = meta.get("unit", "")
             if unit:
-                cb.set_label(unit, color=pal.mpl_text, fontsize=9.0, labelpad=3)
+                cb.set_label(unit, color=lbl_col, fontsize=9.0, labelpad=3)
             if fig is self.figure:
                 self._cax = cax
+                self._cbar_bg_patch = cbar_bg
+                self._hud_rects["colorbar"] = (cx, cy, cw, ch)
 
         if fig is self.figure:
             self._ax = ax
+            try:
+                ax.apply_aspect()
+            except Exception:
+                pass
 
     def _draw_boundaries(self, ax: Any, dark_bg: bool) -> None:
         br = self._boundary_result
@@ -888,13 +1020,19 @@ class MapCanvasWidget(QWidget):
                 bar_um = v
         frac_w = min(0.36, max(0.06, bar_um / vis_um))
 
-        # Place pill in bottom-right of axes
+        # Place pill in bottom-right of axes by default, or at user-dragged position
         pad_x = 0.025
         pad_y = 0.03
         box_w = max(frac_w + 0.04, 0.13)
         box_h = 0.072
-        bx = 1.0 - pad_x - box_w
-        by = pad_y
+        custom = self._hud_positions.get("scalebar")
+        if custom is not None:
+            bx, by = self._clamp_hud_position("scalebar", custom[0], custom[1], box_w, box_h)
+        else:
+            bx = 1.0 - pad_x - box_w
+            by = pad_y
+        if ax.figure is self.figure:
+            self._hud_rects["scalebar"] = (bx, by, box_w, box_h)
 
         pill = FancyBboxPatch(
             (bx, by),
@@ -931,8 +1069,15 @@ class MapCanvasWidget(QWidget):
         )
 
     def _draw_triad(self, ax: Any) -> None:
-        # Bottom-left RD (right), TD (down), ND (out of plane)
-        bx, by, bw, bh = 0.022, 0.028, 0.115, 0.125
+        # Bottom-left RD (right), TD (down), ND (out of plane) by default, or at user-dragged position
+        bw, bh = 0.115, 0.125
+        custom = self._hud_positions.get("triad")
+        if custom is not None:
+            bx, by = self._clamp_hud_position("triad", custom[0], custom[1], bw, bh)
+        else:
+            bx, by = 0.022, 0.028
+        if ax.figure is self.figure:
+            self._hud_rects["triad"] = (bx, by, bw, bh)
         pill = FancyBboxPatch(
             (bx, by),
             bw,
@@ -992,7 +1137,15 @@ class MapCanvasWidget(QWidget):
             return
 
         # Floating card in top-right corner of map axes (zorder=30 strictly above all boundaries, markers & HUD)
-        iax = ax.inset_axes([0.745, 0.725, 0.235, 0.25], zorder=30)
+        iw, ih = 0.235, 0.25
+        custom = self._hud_positions.get("ipf_key")
+        if custom is not None:
+            ix, iy = self._clamp_hud_position("ipf_key", custom[0], custom[1], iw, ih)
+        else:
+            ix, iy = 0.745, 0.725
+        if ax.figure is self.figure:
+            self._hud_rects["ipf_key"] = (ix, iy, iw, ih)
+        iax = ax.inset_axes([ix, iy, iw, ih], zorder=30)
         iax.set_facecolor((0.06, 0.09, 0.14, 0.90))
         for sp in iax.spines.values():
             sp.set_color((0.45, 0.58, 0.75, 0.65))
@@ -1059,8 +1212,14 @@ class MapCanvasWidget(QWidget):
         line_h = 0.044
         box_h = n * line_h + 0.028
         box_w = 0.275
-        bx = 1.0 - 0.022 - box_w
-        by = 1.0 - 0.025 - box_h
+        custom = self._hud_positions.get("legend")
+        if custom is not None:
+            bx, by = self._clamp_hud_position("legend", custom[0], custom[1], box_w, box_h)
+        else:
+            bx = 1.0 - 0.022 - box_w
+            by = 1.0 - 0.025 - box_h
+        if ax.figure is self.figure:
+            self._hud_rects["legend"] = (bx, by, box_w, box_h)
 
         pill = FancyBboxPatch(
             (bx, by),
@@ -1190,8 +1349,31 @@ class MapCanvasWidget(QWidget):
         self._current_ylim = (ny0, ny1)
         self.render()
 
+    def _clear_hud_ghost(self) -> None:
+        if self._hud_ghost is not None:
+            try:
+                self._hud_ghost.remove()
+            except Exception:
+                pass
+            self._hud_ghost = None
+
     def _on_press(self, event: Any) -> None:
-        if self._dataset is None or event.inaxes is not self._ax:
+        if self._dataset is None:
+            return
+
+        # 1. Check movable HUD elements FIRST (before inaxes check so colorbar & IPF inset are always draggable!)
+        if event.button == 1 and event.x is not None and event.y is not None:
+            hit = self.hud_hit_test(float(event.x), float(event.y))
+            if hit is not None and hit in self._hud_rects:
+                rx, ry, _rw, _rh = self._hud_rects[hit]
+                self._dragging_hud = hit
+                self._hud_drag_start_px = (float(event.x), float(event.y))
+                self._hud_drag_start_pos = (rx, ry)
+                self._clear_hud_ghost()
+                self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
+                return
+
+        if event.inaxes is not self._ax:
             return
         if event.xdata is None or event.ydata is None:
             return
@@ -1220,6 +1402,67 @@ class MapCanvasWidget(QWidget):
         if self._dataset is None:
             return
 
+        # Active HUD drag
+        if (
+            self._dragging_hud is not None
+            and self._hud_drag_start_px is not None
+            and self._hud_drag_start_pos is not None
+            and event.x is not None
+            and event.y is not None
+        ):
+            name = self._dragging_hud
+            rect = self._hud_rects.get(name)
+            if rect is None:
+                return
+            _rx, _ry, w, h = rect
+            dx_px = float(event.x) - self._hud_drag_start_px[0]
+            dy_px = float(event.y) - self._hud_drag_start_px[1]
+            sx, sy = self._hud_drag_start_pos
+
+            if name == "colorbar":
+                fb = self.figure.bbox
+                if fb.width > 1 and fb.height > 1:
+                    nx, ny = self._clamp_hud_position(
+                        name, sx + dx_px / fb.width, sy + dy_px / fb.height, w, h
+                    )
+                    self._hud_positions[name] = (nx, ny)
+                    self._hud_rects[name] = (nx, ny, w, h)
+                    if self._cax is not None:
+                        self._cax.set_position([nx, ny, w, h])
+                    if self._cbar_bg_patch is not None:
+                        self._cbar_bg_patch.set_bounds(nx - 0.028, ny - 0.056, w + 0.056, h + 0.070)
+                    self.canvas.draw_idle()
+            else:
+                ab = self._ax.get_window_extent()
+                if ab.width > 1 and ab.height > 1:
+                    nx, ny = self._clamp_hud_position(
+                        name, sx + dx_px / ab.width, sy + dy_px / ab.height, w, h
+                    )
+                    self._hud_positions[name] = (nx, ny)
+                    self._hud_rects[name] = (nx, ny, w, h)
+                    if name == "ipf_key" and self._key_ax is not None:
+                        ap = self._ax.get_position()
+                        self._key_ax.set_position(
+                            [ap.x0 + nx * ap.width, ap.y0 + ny * ap.height, w * ap.width, h * ap.height]
+                        )
+                    else:
+                        self._clear_hud_ghost()
+                        ghost = Rectangle(
+                            (nx, ny),
+                            w,
+                            h,
+                            transform=self._ax.transAxes,
+                            facecolor=(0.22, 0.74, 0.97, 0.20),
+                            edgecolor="#38BDF8",
+                            linewidth=1.6,
+                            linestyle="--",
+                            zorder=35,
+                        )
+                        self._ax.add_patch(ghost)
+                        self._hud_ghost = ghost
+                    self.canvas.draw_idle()
+            return
+
         if self._panning and self._pan_start_px is not None and self._pan_start_lim is not None:
             bbox = self._ax.get_window_extent()
             if bbox.width > 1 and bbox.height > 1:
@@ -1234,6 +1477,18 @@ class MapCanvasWidget(QWidget):
                 self._ax.set_ylim(self._current_ylim)
                 self.canvas.draw_idle()
             return
+
+        # Hover cursor feedback over movable HUD elements when not dragging anything
+        if self._drag_origin is None and event.x is not None and event.y is not None:
+            hit = self.hud_hit_test(float(event.x), float(event.y))
+            if hit is not None:
+                if not self._hovering_hud:
+                    self._hovering_hud = True
+                    self.canvas.setCursor(Qt.CursorShape.OpenHandCursor)
+                return
+            if self._hovering_hud:
+                self._hovering_hud = False
+                self.set_tool_mode(self._tool_mode)
 
         if event.inaxes is not self._ax or event.xdata is None or event.ydata is None:
             return
@@ -1284,6 +1539,16 @@ class MapCanvasWidget(QWidget):
                 self.canvas.draw_idle()
 
     def _on_release(self, event: Any) -> None:
+        if self._dragging_hud is not None:
+            self._dragging_hud = None
+            self._hud_drag_start_px = None
+            self._hud_drag_start_pos = None
+            self._hovering_hud = False
+            self._clear_hud_ghost()
+            self.set_tool_mode(self._tool_mode)
+            self.render()
+            return
+
         if self._panning:
             self._panning = False
             self._pan_start_px = None
