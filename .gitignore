@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# macOS local app bundle & system metadata
+OpenCrystal.app/
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Runtime logs
+.opencrystal_launch.log
+*.log
+
+# IDE / editor configs
+.idea/
+.vscode/
+*.swp
+*.swo
