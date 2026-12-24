@@ -307,6 +307,9 @@ def build_qss(palette: ThemePalette) -> str:
     QToolButton[popupMode="1"] {{
         padding-right: 19px;
     }}
+    QToolButton[popupMode="2"] {{
+        padding-right: 16px;
+    }}
     QToolButton::menu-button {{
         border: none;
         border-left: 1px solid {p.border};

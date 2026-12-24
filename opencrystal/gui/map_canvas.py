@@ -12,18 +12,27 @@ from matplotlib.collections import LineCollection
 from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch, Rectangle
+from matplotlib import patheffects as pe
 import matplotlib
 import matplotlib.cm as cm
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
+    QComboBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
+    QPushButton,
     QSizePolicy,
+    QSlider,
     QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from opencrystal.core.dataset import EBSDDataset
@@ -125,8 +134,95 @@ _HUD_DEFAULT_SIZES: dict[str, tuple[float, float]] = {
     "triad": (0.115, 0.125),
     "ipf_key": (0.235, 0.25),
     "legend": (0.275, 0.16),
-    "colorbar": (0.70, 0.025),
+    "colorbar": (0.56, 0.025),
 }
+DEFAULT_HUD_SCALES: dict[str, float] = {k: 1.0 for k in HUD_NAMES}
+DEFAULT_HUD_BG_ALPHAS: dict[str, float] = {
+    "scalebar": 0.78,
+    "triad": 0.78,
+    "ipf_key": 0.90,
+    "legend": 0.90,
+    "colorbar": 0.88,
+}
+_HUD_LABELS_CN: dict[str, str] = {
+    "scalebar": "比例尺",
+    "triad": "坐标轴",
+    "ipf_key": "IPF 色键",
+    "legend": "离散图例",
+    "colorbar": "标量色条",
+}
+
+
+class _HudDragOverlay(QWidget):
+    """Lightweight native Qt overlay that glides a grabbed HUD pixmap at 60-120 FPS with zero Matplotlib redraws."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._pixmap: QPixmap | None = None
+        self._rect: QRectF | None = None
+        self._label: str = ""
+        self.hide()
+        parent.installEventFilter(self)
+
+    def eventFilter(self, watched: Any, event: QEvent) -> bool:
+        if watched is self.parent() and event.type() == QEvent.Type.Resize:
+            self.setGeometry(self.parent().rect())
+        return super().eventFilter(watched, event)
+
+    def begin_drag(self, pixmap: QPixmap | None, rect: QRectF, label: str = "") -> None:
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+        self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        self._rect = QRectF(rect)
+        self._label = label
+        self.show()
+        self.raise_()
+        self.update()
+
+    def move_to(self, rect: QRectF) -> None:
+        self._rect = QRectF(rect)
+        self.update()
+
+    def clear(self) -> None:
+        self._pixmap = None
+        self._rect = None
+        self._label = ""
+        self.hide()
+
+    def paintEvent(self, _event: Any) -> None:
+        if self._rect is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        r = self._rect
+        # Subtle drop shadow
+        shadow_r = r.translated(2.0, 3.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 72))
+        painter.drawRoundedRect(shadow_r, 5.0, 5.0)
+
+        if self._pixmap is not None:
+            painter.setOpacity(0.92)
+            painter.drawPixmap(r, self._pixmap, QRectF(self._pixmap.rect()))
+            painter.setOpacity(1.0)
+        else:
+            painter.setBrush(QColor(15, 23, 42, 165))
+            painter.drawRoundedRect(r, 5.0, 5.0)
+            if self._label:
+                painter.setPen(QColor("#E2E8F0"))
+                painter.drawText(r, Qt.AlignmentFlag.AlignCenter, self._label)
+
+        pen = QPen(QColor("#38BDF8"), 1.6, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(r, 5.0, 5.0)
+        painter.end()
 
 
 class MapCanvasWidget(QWidget):
@@ -169,15 +265,22 @@ class MapCanvasWidget(QWidget):
         self._selected_grain_id: int | None = None
         self._line_coords: tuple[float, float, float, float] | None = None
 
-        # Movable HUD element state (None = default corner/bottom position)
+        # Movable & stylable HUD element state (None = default corner/bottom position)
         self._hud_positions: dict[str, tuple[float, float] | None] = {k: None for k in HUD_NAMES}
+        self._hud_scales: dict[str, float] = dict(DEFAULT_HUD_SCALES)
+        self._hud_bg_alphas: dict[str, float] = dict(DEFAULT_HUD_BG_ALPHAS)
+        self._colorbar_alpha_customized: bool = False
         self._hud_rects: dict[str, tuple[float, float, float, float]] = {}
         self._dragging_hud: str | None = None
         self._hud_drag_start_px: tuple[float, float] | None = None
         self._hud_drag_start_pos: tuple[float, float] | None = None
-        self._hud_ghost: Any = None
+        self._hud_drag_grab_offset: tuple[float, float, float, float] | None = None
         self._cbar_bg_patch: Any = None
         self._hovering_hud: bool = False
+        self._hud_style_timer = QTimer(self)
+        self._hud_style_timer.setSingleShot(True)
+        self._hud_style_timer.setInterval(35)
+        self._hud_style_timer.timeout.connect(self.render)
 
         # Drag interaction state
         self._panning: bool = False
@@ -243,10 +346,17 @@ class MapCanvasWidget(QWidget):
         btn_clear_mark.clicked.connect(self.clear_markers)
         bar_lay.addWidget(btn_clear_mark)
 
+        self.btn_hud_style = QToolButton()
+        self.btn_hud_style.setText("标注样式")
+        self.btn_hud_style.setToolTip("调节色条、IPF 色键、比例尺、坐标轴与图例的缩放比例和背景不透明度（也可悬停标注后按 Shift+滚轮 缩放）")
+        self.btn_hud_style.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._build_hud_style_menu()
+        bar_lay.addWidget(self.btn_hud_style)
+
         self.btn_reset_hud = QToolButton()
         self.btn_reset_hud.setText("重置标注")
-        self.btn_reset_hud.setToolTip("恢复比例尺、色条/色键、图例与坐标轴的默认位置")
-        self.btn_reset_hud.clicked.connect(self.reset_hud_positions)
+        self.btn_reset_hud.setToolTip("恢复比例尺、色条/色键、图例与坐标轴的默认位置、大小与透明度")
+        self.btn_reset_hud.clicked.connect(self.reset_hud_all)
         bar_lay.addWidget(self.btn_reset_hud)
 
         bar_lay.addStretch(1)
@@ -273,14 +383,138 @@ class MapCanvasWidget(QWidget):
         self._ax = self.figure.add_axes([0.02, 0.04, 0.96, 0.91])
         self._cax: Any = None
         self._key_ax: Any = None
+        self._drag_overlay = _HudDragOverlay(self.canvas)
 
         # Connect Matplotlib events
         self.canvas.mpl_connect("scroll_event", self._on_scroll)
         self.canvas.mpl_connect("button_press_event", self._on_press)
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_release)
+        self.canvas.mpl_connect("resize_event", self._on_canvas_resize)
 
         self._render_placeholder()
+
+    def _build_hud_style_menu(self) -> None:
+        menu = QMenu(self.btn_hud_style)
+        card = QFrame()
+        card.setObjectName("CardFrame")
+        card.setMinimumWidth(258)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(7)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(6)
+
+        self.combo_hud_target = QComboBox()
+        for key, label in [
+            ("all", "全部标注"),
+            ("colorbar", "标量色条 (Colorbar)"),
+            ("ipf_key", "IPF 色键"),
+            ("scalebar", "比例尺"),
+            ("triad", "坐标轴 (RD/TD/ND)"),
+            ("legend", "离散图例"),
+        ]:
+            self.combo_hud_target.addItem(label, key)
+        self.combo_hud_target.currentIndexChanged.connect(self._sync_hud_style_sliders)
+        form.addRow("对象:", self.combo_hud_target)
+
+        # Scale slider (50% - 200%)
+        scale_row = QHBoxLayout()
+        scale_row.setSpacing(6)
+        self.slider_hud_scale = QSlider(Qt.Orientation.Horizontal)
+        self.slider_hud_scale.setRange(50, 200)
+        self.slider_hud_scale.setSingleStep(5)
+        self.slider_hud_scale.setValue(100)
+        self.slider_hud_scale.valueChanged.connect(self._on_hud_scale_slider)
+        self.lbl_hud_scale = QLabel("100%")
+        self.lbl_hud_scale.setFixedWidth(38)
+        self.lbl_hud_scale.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        scale_row.addWidget(self.slider_hud_scale, 1)
+        scale_row.addWidget(self.lbl_hud_scale)
+        form.addRow("缩放比例:", scale_row)
+
+        # Background opacity slider (0% - 100%)
+        alpha_row = QHBoxLayout()
+        alpha_row.setSpacing(6)
+        self.slider_hud_alpha = QSlider(Qt.Orientation.Horizontal)
+        self.slider_hud_alpha.setRange(0, 100)
+        self.slider_hud_alpha.setSingleStep(5)
+        self.slider_hud_alpha.setValue(85)
+        self.slider_hud_alpha.valueChanged.connect(self._on_hud_alpha_slider)
+        self.lbl_hud_alpha = QLabel("85%")
+        self.lbl_hud_alpha.setFixedWidth(38)
+        self.lbl_hud_alpha.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        alpha_row.addWidget(self.slider_hud_alpha, 1)
+        alpha_row.addWidget(self.lbl_hud_alpha)
+        form.addRow("背景透明:", alpha_row)
+
+        lay.addLayout(form)
+
+        hint = QLabel("提示：0% 为全透明；悬停任意标注按 Shift+滚轮 可快速缩放")
+        hint.setObjectName("MutedLabel")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("font-size: 10px;")
+        lay.addWidget(hint)
+
+        btn_reset = QPushButton("恢复默认样式与位置")
+        btn_reset.clicked.connect(self.reset_hud_all)
+        lay.addWidget(btn_reset)
+
+        act = QWidgetAction(menu)
+        act.setDefaultWidget(card)
+        menu.addAction(act)
+        menu.aboutToShow.connect(self._sync_hud_style_sliders)
+        self.btn_hud_style.setMenu(menu)
+        self._hud_style_menu = menu
+
+    def _sync_hud_style_sliders(self) -> None:
+        target = str(self.combo_hud_target.currentData() or "all")
+        if target == "all":
+            scale_val = float(np.mean([self._hud_scales[k] for k in HUD_NAMES]))
+            alpha_val = float(np.mean([self._hud_bg_alphas[k] for k in HUD_NAMES]))
+        else:
+            scale_val = self._hud_scales.get(target, 1.0)
+            alpha_val = self._hud_bg_alphas.get(target, 0.85)
+        sp = int(round(scale_val * 100))
+        ap = int(round(alpha_val * 100))
+        self.slider_hud_scale.blockSignals(True)
+        self.slider_hud_scale.setValue(sp)
+        self.slider_hud_scale.blockSignals(False)
+        self.lbl_hud_scale.setText(f"{sp}%")
+
+        self.slider_hud_alpha.blockSignals(True)
+        self.slider_hud_alpha.setValue(ap)
+        self.slider_hud_alpha.blockSignals(False)
+        self.lbl_hud_alpha.setText(f"{ap}%")
+
+    def _on_hud_scale_slider(self, value: int) -> None:
+        self.lbl_hud_scale.setText(f"{value}%")
+        scale = float(np.clip(value / 100.0, 0.5, 2.0))
+        target = str(self.combo_hud_target.currentData() or "all")
+        targets = HUD_NAMES if target == "all" else (target,)
+        for k in targets:
+            self._hud_scales[k] = scale
+        self._hud_style_timer.start()
+
+    def _on_hud_alpha_slider(self, value: int) -> None:
+        self.lbl_hud_alpha.setText(f"{value}%")
+        alpha = float(np.clip(value / 100.0, 0.0, 1.0))
+        target = str(self.combo_hud_target.currentData() or "all")
+        targets = HUD_NAMES if target == "all" else (target,)
+        for k in targets:
+            self._hud_bg_alphas[k] = alpha
+            if k == "colorbar":
+                self._colorbar_alpha_customized = True
+        self._hud_style_timer.start()
+
+    def _on_canvas_resize(self, _event: Any) -> None:
+        if self._ax is not None:
+            try:
+                self._ax.apply_aspect()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Public setters & state management
@@ -462,44 +696,97 @@ class MapCanvasWidget(QWidget):
             raise ValueError(f"Unknown HUD element '{name}'. Expected one of {HUD_NAMES}")
         return self._hud_positions.get(name)
 
+    def set_hud_scale(self, name: str, scale: float) -> None:
+        """Set scaling factor in [0.5, 2.0] for a movable HUD element."""
+        if name not in HUD_NAMES:
+            raise ValueError(f"Unknown HUD element '{name}'. Expected one of {HUD_NAMES}")
+        self._hud_scales[name] = float(np.clip(scale, 0.5, 2.0))
+        self._sync_hud_style_sliders()
+        self.render()
+
+    def get_hud_scale(self, name: str) -> float:
+        """Return scaling factor for a movable HUD element."""
+        if name not in HUD_NAMES:
+            raise ValueError(f"Unknown HUD element '{name}'. Expected one of {HUD_NAMES}")
+        return float(self._hud_scales[name])
+
+    def set_hud_bg_alpha(self, name: str, alpha: float) -> None:
+        """Set background opacity in [0.0, 1.0] for a movable HUD element (0.0 = fully transparent)."""
+        if name not in HUD_NAMES:
+            raise ValueError(f"Unknown HUD element '{name}'. Expected one of {HUD_NAMES}")
+        self._hud_bg_alphas[name] = float(np.clip(alpha, 0.0, 1.0))
+        if name == "colorbar":
+            self._colorbar_alpha_customized = True
+        self._sync_hud_style_sliders()
+        self.render()
+
+    def get_hud_bg_alpha(self, name: str) -> float:
+        """Return background opacity for a movable HUD element."""
+        if name not in HUD_NAMES:
+            raise ValueError(f"Unknown HUD element '{name}'. Expected one of {HUD_NAMES}")
+        return float(self._hud_bg_alphas[name])
+
     def reset_hud_positions(self) -> None:
         """Reset all movable HUD annotations back to their default corner/bottom positions."""
         for k in HUD_NAMES:
             self._hud_positions[k] = None
         self.render()
 
+    def reset_hud_all(self) -> None:
+        """Reset all HUD positions, scales (1.0), and background opacities to defaults."""
+        for k in HUD_NAMES:
+            self._hud_positions[k] = None
+            self._hud_scales[k] = DEFAULT_HUD_SCALES[k]
+            self._hud_bg_alphas[k] = DEFAULT_HUD_BG_ALPHAS[k]
+        self._colorbar_alpha_customized = False
+        self._sync_hud_style_sliders()
+        self.render()
+
+    def _hud_display_bbox(self, name: str, rect: tuple[float, float, float, float]) -> tuple[float, float, float, float] | None:
+        """Return Matplotlib display-pixel (px0, py0, px1, py1) bbox for a HUD normalized rect."""
+        rx, ry, rw, rh = rect
+        dpr = max(1.0, float(self.canvas.devicePixelRatioF()))
+        if name == "colorbar":
+            pts = self.figure.transFigure.transform(
+                np.array([[rx, ry], [rx + rw, ry + rh]], dtype=np.float64)
+            )
+            s = self._hud_scales.get("colorbar", 1.0)
+            px0 = float(pts[0, 0]) - 14.0 * dpr
+            py0 = float(pts[0, 1]) - (28.0 * s + 4.0) * dpr
+            px1 = float(pts[1, 0]) + 14.0 * dpr
+            py1 = float(pts[1, 1]) + 8.0 * dpr
+            return (px0, py0, px1, py1)
+        if self._ax is None:
+            return None
+        pts = self._ax.transAxes.transform(
+            np.array([[rx, ry], [rx + rw, ry + rh]], dtype=np.float64)
+        )
+        pad = 4.0 * dpr
+        return (float(pts[0, 0]) - pad, float(pts[0, 1]) - pad, float(pts[1, 0]) + pad, float(pts[1, 1]) + pad)
+
+    def _mpl_bbox_to_qt_rectf(self, px0: float, py0: float, px1: float, py1: float) -> QRectF:
+        """Convert Matplotlib display pixel bbox (Y-up, device px) to Qt logical QRectF (Y-down)."""
+        dpr = max(1.0, float(self.canvas.devicePixelRatioF()))
+        ch = float(self.canvas.height())
+        qt_x = px0 / dpr
+        qt_y = ch - (py1 / dpr)
+        qt_w = max(8.0, (px1 - px0) / dpr)
+        qt_h = max(8.0, (py1 - py0) / dpr)
+        return QRectF(qt_x, qt_y, qt_w, qt_h)
+
     def hud_hit_test(self, display_x: float, display_y: float) -> str | None:
         """Return the topmost movable HUD element name under display pixel coordinates, or None."""
         if self._dataset is None or not self._hud_rects:
             return None
 
-        # Ensure axes aspect position is up-to-date even before first paint in headless runs
-        if self._ax is not None:
-            try:
-                self._ax.apply_aspect()
-            except Exception:
-                pass
-
         for name in ("ipf_key", "colorbar", "legend", "scalebar", "triad"):
             rect = self._hud_rects.get(name)
             if rect is None:
                 continue
-            rx, ry, rw, rh = rect
-            if name == "colorbar":
-                pts = self.figure.transFigure.transform(
-                    np.array([[rx, ry], [rx + rw, ry + rh]], dtype=np.float64)
-                )
-                px0, py0 = float(pts[0, 0]) - 8.0, float(pts[0, 1]) - 28.0
-                px1, py1 = float(pts[1, 0]) + 8.0, float(pts[1, 1]) + 6.0
-            else:
-                if self._ax is None:
-                    continue
-                pts = self._ax.transAxes.transform(
-                    np.array([[rx, ry], [rx + rw, ry + rh]], dtype=np.float64)
-                )
-                px0, py0 = float(pts[0, 0]) - 4.0, float(pts[0, 1]) - 4.0
-                px1, py1 = float(pts[1, 0]) + 4.0, float(pts[1, 1]) + 4.0
-
+            bbox = self._hud_display_bbox(name, rect)
+            if bbox is None:
+                continue
+            px0, py0, px1, py1 = bbox
             if px0 <= display_x <= px1 and py0 <= display_y <= py1:
                 return name
         return None
@@ -802,7 +1089,6 @@ class MapCanvasWidget(QWidget):
             self._key_ax = None
             self._cbar_bg_patch = None
             self._hud_rects.clear()
-            self._hud_ghost = None
 
         is_scalar = bool(meta["is_scalar"])
         has_cbar = is_scalar and include_key and meta["cmap"] is not None
@@ -904,27 +1190,34 @@ class MapCanvasWidget(QWidget):
         if include_key and meta["legend_items"]:
             self._draw_discrete_legend(ax, meta["legend_items"])
 
-        # Horizontal Colorbar (bottom default, freely movable in figure coordinates)
+        # Horizontal Colorbar (bottom default, freely movable & scalable in figure coordinates)
         if has_cbar:
-            cw, ch = 0.70, 0.025
+            s_cb = self._hud_scales["colorbar"]
+            alpha_cb = self._hud_bg_alphas["colorbar"]
+            cw = float(np.clip(0.56 * s_cb, 0.22, 0.90))
+            ch = float(np.clip(0.025 * s_cb, 0.014, 0.055))
             custom_cb = self._hud_positions.get("colorbar")
             if custom_cb is not None:
                 cx, cy = self._clamp_hud_position("colorbar", custom_cb[0], custom_cb[1], cw, ch)
             else:
-                cx, cy = 0.15, 0.072
+                cx = 0.5 - 0.5 * cw
+                cy = 0.072
 
             over_map = cy > 0.13
+            show_pill = (over_map or self._colorbar_alpha_customized) and (alpha_cb > 0.01)
             cbar_bg = None
-            if over_map:
-                # Translucent dark pill behind colorbar when dragged over map so ticks & unit label stay crisp
+            if show_pill:
+                pad_x = 0.026
+                pad_bot = 0.044 + 0.012 * s_cb
+                pad_top = 0.014 + 0.004 * s_cb
                 cbar_bg = FancyBboxPatch(
-                    (cx - 0.028, cy - 0.056),
-                    cw + 0.056,
-                    ch + 0.070,
+                    (cx - pad_x, cy - pad_bot),
+                    cw + 2.0 * pad_x,
+                    ch + pad_bot + pad_top,
                     boxstyle="round,pad=0.004,rounding_size=0.012",
                     transform=fig.transFigure,
-                    facecolor=(0.06, 0.09, 0.14, 0.88),
-                    edgecolor=(0.45, 0.58, 0.75, 0.60),
+                    facecolor=(0.06, 0.09, 0.14, alpha_cb),
+                    edgecolor=(0.45, 0.58, 0.75, min(0.65, alpha_cb * 0.72)),
                     linewidth=0.85,
                     zorder=29,
                 )
@@ -934,14 +1227,22 @@ class MapCanvasWidget(QWidget):
             sm = cm.ScalarMappable(norm=meta["norm"], cmap=meta["cmap"])
             sm.set_array([])
             cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
-            cb.outline.set_edgecolor("#94A3B8" if over_map else pal.mpl_spine)
+            use_light_ink = (show_pill and alpha_cb >= 0.30) or (over_map and alpha_cb < 0.30)
+            cb.outline.set_edgecolor("#94A3B8" if use_light_ink else pal.mpl_spine)
             cb.outline.set_linewidth(0.8)
-            tick_col = "#E2E8F0" if over_map else pal.text_secondary
-            lbl_col = "#F8FAFC" if over_map else pal.mpl_text
-            cb.ax.tick_params(colors=tick_col, labelsize=8.5, length=3, pad=2)
+            tick_col = "#E2E8F0" if use_light_ink else pal.text_secondary
+            lbl_col = "#F8FAFC" if use_light_ink else pal.mpl_text
+            tick_fs = float(np.clip(8.5 * s_cb, 6.2, 13.5))
+            lbl_fs = float(np.clip(9.0 * s_cb, 6.5, 14.5))
+            cb.ax.tick_params(colors=tick_col, labelsize=tick_fs, length=3, pad=2)
             unit = meta.get("unit", "")
             if unit:
-                cb.set_label(unit, color=lbl_col, fontsize=9.0, labelpad=3)
+                cb.set_label(unit, color=lbl_col, fontsize=lbl_fs, labelpad=3)
+            if over_map and alpha_cb < 0.30:
+                stroke = [pe.withStroke(linewidth=2.4, foreground=(0.05, 0.08, 0.13, 0.92))]
+                for t in cb.ax.get_xticklabels():
+                    t.set_path_effects(stroke)
+                cb.ax.xaxis.label.set_path_effects(stroke)
             if fig is self.figure:
                 self._cax = cax
                 self._cbar_bg_patch = cbar_bg
@@ -1008,23 +1309,25 @@ class MapCanvasWidget(QWidget):
 
     def _draw_scalebar(self, ax: Any) -> None:
         assert self._dataset is not None
+        s = self._hud_scales["scalebar"]
+        alpha = self._hud_bg_alphas["scalebar"]
         x0, x1 = ax.get_xlim()
         vis_px = abs(x1 - x0)
         vis_um = max(1e-6, vis_px * self._dataset.x_step)
-        target_um = vis_um * 0.20
+        target_um = vis_um * float(np.clip(0.20 * s, 0.08, 0.42))
 
         nice_vals = [0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000]
         bar_um = nice_vals[0]
         for v in nice_vals:
             if v <= target_um * 1.25:
                 bar_um = v
-        frac_w = min(0.36, max(0.06, bar_um / vis_um))
+        frac_w = min(0.65, max(0.05, bar_um / vis_um))
 
         # Place pill in bottom-right of axes by default, or at user-dragged position
         pad_x = 0.025
         pad_y = 0.03
-        box_w = max(frac_w + 0.04, 0.13)
-        box_h = 0.072
+        box_w = min(0.85, max(frac_w + 0.04 * s, 0.13 * s))
+        box_h = float(np.clip(0.072 * s, 0.042, 0.16))
         custom = self._hud_positions.get("scalebar")
         if custom is not None:
             bx, by = self._clamp_hud_position("scalebar", custom[0], custom[1], box_w, box_h)
@@ -1034,43 +1337,54 @@ class MapCanvasWidget(QWidget):
         if ax.figure is self.figure:
             self._hud_rects["scalebar"] = (bx, by, box_w, box_h)
 
-        pill = FancyBboxPatch(
-            (bx, by),
-            box_w,
-            box_h,
-            boxstyle="round,pad=0.008,rounding_size=0.015",
-            transform=ax.transAxes,
-            facecolor=(0.06, 0.09, 0.14, 0.78),
-            edgecolor=(0.45, 0.55, 0.70, 0.45),
-            linewidth=0.75,
-            zorder=20,
-        )
-        ax.add_patch(pill)
+        if alpha > 0.01:
+            pill = FancyBboxPatch(
+                (bx, by),
+                box_w,
+                box_h,
+                boxstyle="round,pad=0.008,rounding_size=0.015",
+                transform=ax.transAxes,
+                facecolor=(0.06, 0.09, 0.14, alpha),
+                edgecolor=(0.45, 0.55, 0.70, min(0.65, alpha * 0.65)),
+                linewidth=0.75,
+                zorder=20,
+            )
+            ax.add_patch(pill)
 
+        stroke = [pe.withStroke(linewidth=2.6, foreground=(0.05, 0.08, 0.13, 0.92))] if alpha < 0.30 else None
         bar_x0 = bx + 0.5 * (box_w - frac_w)
         bar_x1 = bar_x0 + frac_w
-        bar_y = by + 0.022
-        ax.plot([bar_x0, bar_x1], [bar_y, bar_y], transform=ax.transAxes, color="#FFFFFF", lw=2.5, solid_capstyle="butt", zorder=21)
-        ax.plot([bar_x0, bar_x0], [bar_y - 0.008, bar_y + 0.008], transform=ax.transAxes, color="#FFFFFF", lw=1.4, zorder=21)
-        ax.plot([bar_x1, bar_x1], [bar_y - 0.008, bar_y + 0.008], transform=ax.transAxes, color="#FFFFFF", lw=1.4, zorder=21)
+        bar_y = by + 0.30 * box_h
+        tick_h = 0.11 * box_h
+        l1 = ax.plot([bar_x0, bar_x1], [bar_y, bar_y], transform=ax.transAxes, color="#FFFFFF", lw=2.5 * s, solid_capstyle="butt", zorder=21)
+        l2 = ax.plot([bar_x0, bar_x0], [bar_y - tick_h, bar_y + tick_h], transform=ax.transAxes, color="#FFFFFF", lw=1.4 * s, zorder=21)
+        l3 = ax.plot([bar_x1, bar_x1], [bar_y - tick_h, bar_y + tick_h], transform=ax.transAxes, color="#FFFFFF", lw=1.4 * s, zorder=21)
+        if stroke:
+            for ln in l1 + l2 + l3:
+                ln.set_path_effects(stroke)
 
         lbl = f"{bar_um:g} µm"
-        ax.text(
+        txt = ax.text(
             0.5 * (bar_x0 + bar_x1),
-            bar_y + 0.016,
+            bar_y + 0.22 * box_h,
             lbl,
             transform=ax.transAxes,
             ha="center",
             va="bottom",
             color="#F8FAFC",
-            fontsize=8.5,
+            fontsize=float(np.clip(8.5 * s, 6.0, 16.0)),
             fontweight="bold",
             zorder=22,
         )
+        if stroke:
+            txt.set_path_effects(stroke)
 
     def _draw_triad(self, ax: Any) -> None:
         # Bottom-left RD (right), TD (down), ND (out of plane) by default, or at user-dragged position
-        bw, bh = 0.115, 0.125
+        s = self._hud_scales["triad"]
+        alpha = self._hud_bg_alphas["triad"]
+        bw = float(np.clip(0.115 * s, 0.065, 0.28))
+        bh = float(np.clip(0.125 * s, 0.072, 0.30))
         custom = self._hud_positions.get("triad")
         if custom is not None:
             bx, by = self._clamp_hud_position("triad", custom[0], custom[1], bw, bh)
@@ -1078,51 +1392,61 @@ class MapCanvasWidget(QWidget):
             bx, by = 0.022, 0.028
         if ax.figure is self.figure:
             self._hud_rects["triad"] = (bx, by, bw, bh)
-        pill = FancyBboxPatch(
-            (bx, by),
-            bw,
-            bh,
-            boxstyle="round,pad=0.006,rounding_size=0.015",
-            transform=ax.transAxes,
-            facecolor=(0.06, 0.09, 0.14, 0.78),
-            edgecolor=(0.45, 0.55, 0.70, 0.45),
-            linewidth=0.75,
-            zorder=20,
-        )
-        ax.add_patch(pill)
 
-        ox, oy = bx + 0.024, by + bh - 0.028
+        if alpha > 0.01:
+            pill = FancyBboxPatch(
+                (bx, by),
+                bw,
+                bh,
+                boxstyle="round,pad=0.006,rounding_size=0.015",
+                transform=ax.transAxes,
+                facecolor=(0.06, 0.09, 0.14, alpha),
+                edgecolor=(0.45, 0.55, 0.70, min(0.65, alpha * 0.65)),
+                linewidth=0.75,
+                zorder=20,
+            )
+            ax.add_patch(pill)
+
+        stroke = [pe.withStroke(linewidth=2.4, foreground=(0.05, 0.08, 0.13, 0.92))] if alpha < 0.30 else None
+        ox, oy = bx + 0.21 * bw, by + bh - 0.22 * bh
+        hl = 4.5 * s
+        hw = 2.6 * s
+        fs = float(np.clip(7.5 * s, 5.5, 14.0))
+
         # RD (+X right)
         ax.add_patch(
             FancyArrowPatch(
                 (ox, oy),
-                (ox + 0.056, oy),
+                (ox + 0.49 * bw, oy),
                 transform=ax.transAxes,
-                arrowstyle="-|>,head_length=4.5,head_width=2.6",
+                arrowstyle=f"-|>,head_length={hl:.1f},head_width={hw:.1f}",
                 color="#F87171",
-                linewidth=1.5,
+                linewidth=1.5 * s,
                 zorder=21,
             )
         )
-        ax.text(ox + 0.060, oy, "RD", transform=ax.transAxes, color="#FCA5A5", fontsize=7.5, fontweight="bold", va="center", ha="left", zorder=22)
+        t_rd = ax.text(ox + 0.52 * bw, oy, "RD", transform=ax.transAxes, color="#FCA5A5", fontsize=fs, fontweight="bold", va="center", ha="left", zorder=22)
 
         # TD (+Y down)
         ax.add_patch(
             FancyArrowPatch(
                 (ox, oy),
-                (ox, oy - 0.068),
+                (ox, oy - 0.54 * bh),
                 transform=ax.transAxes,
-                arrowstyle="-|>,head_length=4.5,head_width=2.6",
+                arrowstyle=f"-|>,head_length={hl:.1f},head_width={hw:.1f}",
                 color="#4ADE80",
-                linewidth=1.5,
+                linewidth=1.5 * s,
                 zorder=21,
             )
         )
-        ax.text(ox + 0.009, oy - 0.072, "TD", transform=ax.transAxes, color="#86EFAC", fontsize=7.5, fontweight="bold", va="top", ha="left", zorder=22)
+        t_td = ax.text(ox + 0.08 * bw, oy - 0.58 * bh, "TD", transform=ax.transAxes, color="#86EFAC", fontsize=fs, fontweight="bold", va="top", ha="left", zorder=22)
 
         # ND out of page dot
-        ax.plot([ox], [oy], marker="o", markersize=4.5, markerfacecolor="#38BDF8", markeredgecolor="#FFFFFF", markeredgewidth=0.7, transform=ax.transAxes, zorder=23)
-        ax.text(ox + 0.044, oy - 0.042, "ND⊙", transform=ax.transAxes, color="#7DD3FC", fontsize=7.2, fontweight="bold", va="center", ha="left", zorder=22)
+        ax.plot([ox], [oy], marker="o", markersize=4.5 * s, markerfacecolor="#38BDF8", markeredgecolor="#FFFFFF", markeredgewidth=0.7, transform=ax.transAxes, zorder=23)
+        t_nd = ax.text(ox + 0.38 * bw, oy - 0.34 * bh, "ND⊙", transform=ax.transAxes, color="#7DD3FC", fontsize=float(np.clip(7.2 * s, 5.2, 13.5)), fontweight="bold", va="center", ha="left", zorder=22)
+        if stroke:
+            for t in (t_rd, t_td, t_nd):
+                t.set_path_effects(stroke)
 
     def _draw_ipf_key_inset(self, ax: Any, ref_dir: str) -> None:
         assert self._dataset is not None
@@ -1137,19 +1461,31 @@ class MapCanvasWidget(QWidget):
             return
 
         # Floating card in top-right corner of map axes (zorder=30 strictly above all boundaries, markers & HUD)
-        iw, ih = 0.235, 0.25
+        s = self._hud_scales["ipf_key"]
+        alpha = self._hud_bg_alphas["ipf_key"]
+        iw = float(np.clip(0.235 * s, 0.12, 0.50))
+        ih = float(np.clip(0.25 * s, 0.13, 0.52))
         custom = self._hud_positions.get("ipf_key")
         if custom is not None:
             ix, iy = self._clamp_hud_position("ipf_key", custom[0], custom[1], iw, ih)
         else:
-            ix, iy = 0.745, 0.725
+            ix = max(0.008, 1.0 - 0.02 - iw)
+            iy = max(0.008, 1.0 - 0.025 - ih)
         if ax.figure is self.figure:
             self._hud_rects["ipf_key"] = (ix, iy, iw, ih)
         iax = ax.inset_axes([ix, iy, iw, ih], zorder=30)
-        iax.set_facecolor((0.06, 0.09, 0.14, 0.90))
-        for sp in iax.spines.values():
-            sp.set_color((0.45, 0.58, 0.75, 0.65))
-            sp.set_linewidth(0.85)
+
+        if alpha <= 0.01:
+            iax.set_facecolor((0.0, 0.0, 0.0, 0.0))
+            iax.patch.set_alpha(0.0)
+            for sp in iax.spines.values():
+                sp.set_visible(False)
+        else:
+            iax.set_facecolor((0.06, 0.09, 0.14, alpha))
+            for sp in iax.spines.values():
+                sp.set_visible(True)
+                sp.set_color((0.45, 0.58, 0.75, min(0.70, alpha * 0.75)))
+                sp.set_linewidth(0.85)
         iax.set_xticks([])
         iax.set_yticks([])
 
@@ -1162,21 +1498,26 @@ class MapCanvasWidget(QWidget):
         iax.set_xlim(-pad_x_l, w + pad_x_r)
         iax.set_ylim(h + pad_y_b, -pad_y_t)
 
+        stroke = [pe.withStroke(linewidth=2.4, foreground=(0.05, 0.08, 0.13, 0.94))] if alpha < 0.30 else None
+
         # Label IPF title in top-left of inset card (clear of triangle)
-        iax.text(
+        t_hdr = iax.text(
             0.05,
             0.94,
             f"IPF-{ref_dir}",
             transform=iax.transAxes,
             color="#F8FAFC",
-            fontsize=7.6,
+            fontsize=float(np.clip(7.6 * s, 5.8, 14.0)),
             fontweight="bold",
             ha="left",
             va="top",
             zorder=3,
         )
+        if stroke:
+            t_hdr.set_path_effects(stroke)
 
         verts = info.get("vertices", []) if isinstance(info, dict) else []
+        v_fs = float(np.clip(7.0 * s, 5.4, 13.0))
         for item in verts:
             vx, vy, vlabel = item[0], item[1], str(item[2])
             if max(abs(vx), abs(vy)) <= 1.5:
@@ -1184,64 +1525,72 @@ class MapCanvasWidget(QWidget):
                 py = vy * h
             else:
                 px, py = float(vx), float(vy)
-            # Position labels neatly outside bottom-left, bottom-right, and top-right vertices
             if py < h * 0.4:
                 tx, ty, ha, va = px, py - h * 0.06, "center", "bottom"
             elif px < w * 0.5:
                 tx, ty, ha, va = px - w * 0.04, py + h * 0.06, "left", "top"
             else:
                 tx, ty, ha, va = px + w * 0.04, py + h * 0.06, "right", "top"
-            iax.text(
+            tv = iax.text(
                 tx,
                 ty,
                 vlabel,
                 color="#F8FAFC",
-                fontsize=7.0,
+                fontsize=v_fs,
                 fontweight="bold",
                 ha=ha,
                 va=va,
                 zorder=3,
             )
+            if stroke:
+                tv.set_path_effects(stroke)
         if ax.figure is self.figure:
             self._key_ax = iax
 
     def _draw_discrete_legend(self, ax: Any, items: list[tuple[tuple[int, int, int], str]]) -> None:
         if not items:
             return
+        s = self._hud_scales["legend"]
+        alpha = self._hud_bg_alphas["legend"]
         n = len(items)
-        line_h = 0.044
-        box_h = n * line_h + 0.028
-        box_w = 0.275
+        line_h = 0.044 * s
+        box_h = min(0.75, n * line_h + 0.028 * s)
+        box_w = float(np.clip(0.275 * s, 0.15, 0.58))
         custom = self._hud_positions.get("legend")
         if custom is not None:
             bx, by = self._clamp_hud_position("legend", custom[0], custom[1], box_w, box_h)
         else:
-            bx = 1.0 - 0.022 - box_w
-            by = 1.0 - 0.025 - box_h
+            bx = max(0.008, 1.0 - 0.022 - box_w)
+            by = max(0.008, 1.0 - 0.025 - box_h)
         if ax.figure is self.figure:
             self._hud_rects["legend"] = (bx, by, box_w, box_h)
 
-        pill = FancyBboxPatch(
-            (bx, by),
-            box_w,
-            box_h,
-            boxstyle="round,pad=0.008,rounding_size=0.015",
-            transform=ax.transAxes,
-            facecolor=(0.06, 0.09, 0.14, 0.90),
-            edgecolor=(0.45, 0.55, 0.70, 0.55),
-            linewidth=0.8,
-            zorder=20,
-        )
-        ax.add_patch(pill)
+        if alpha > 0.01:
+            pill = FancyBboxPatch(
+                (bx, by),
+                box_w,
+                box_h,
+                boxstyle="round,pad=0.008,rounding_size=0.015",
+                transform=ax.transAxes,
+                facecolor=(0.06, 0.09, 0.14, alpha),
+                edgecolor=(0.45, 0.55, 0.70, min(0.65, alpha * 0.65)),
+                linewidth=0.8,
+                zorder=20,
+            )
+            ax.add_patch(pill)
 
+        stroke = [pe.withStroke(linewidth=2.4, foreground=(0.05, 0.08, 0.13, 0.92))] if alpha < 0.30 else None
+        sw_w = 0.020 * s
+        sw_h = 0.022 * s
+        fs = float(np.clip(7.8 * s, 5.8, 14.0))
         for idx, (rgb_t, label) in enumerate(items):
-            yy = by + box_h - 0.026 - idx * line_h
+            yy = by + box_h - 0.026 * s - idx * line_h
             sw_col = (rgb_t[0] / 255.0, rgb_t[1] / 255.0, rgb_t[2] / 255.0)
             ax.add_patch(
                 Rectangle(
-                    (bx + 0.014, yy - 0.012),
-                    0.020,
-                    0.022,
+                    (bx + 0.014 * s, yy - 0.5 * sw_h),
+                    sw_w,
+                    sw_h,
                     transform=ax.transAxes,
                     facecolor=sw_col,
                     edgecolor="#FFFFFF",
@@ -1249,17 +1598,19 @@ class MapCanvasWidget(QWidget):
                     zorder=21,
                 )
             )
-            ax.text(
-                bx + 0.042,
+            tl = ax.text(
+                bx + 0.042 * s,
                 yy,
                 label,
                 transform=ax.transAxes,
                 color="#F8FAFC",
-                fontsize=7.8,
+                fontsize=fs,
                 va="center",
                 ha="left",
                 zorder=22,
             )
+            if stroke:
+                tl.set_path_effects(stroke)
 
     # ------------------------------------------------------------------
     # Publication Figure Export
@@ -1319,7 +1670,22 @@ class MapCanvasWidget(QWidget):
             self._temp_text = None
 
     def _on_scroll(self, event: Any) -> None:
-        if self._dataset is None or event.inaxes is not self._ax:
+        if self._dataset is None:
+            return
+
+        # Shift + Mouse Wheel over any movable HUD element resizes it smoothly
+        mods = QApplication.keyboardModifiers()
+        is_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier) or (
+            str(getattr(event, "key", "") or "").lower() == "shift"
+        )
+        if is_shift and event.x is not None and event.y is not None:
+            hit = self.hud_hit_test(float(event.x), float(event.y))
+            if hit is not None:
+                factor = 1.10 if event.button == "up" else (1.0 / 1.10)
+                self.set_hud_scale(hit, self._hud_scales[hit] * factor)
+                return
+
+        if event.inaxes is not self._ax:
             return
         if event.xdata is None or event.ydata is None:
             return
@@ -1349,14 +1715,6 @@ class MapCanvasWidget(QWidget):
         self._current_ylim = (ny0, ny1)
         self.render()
 
-    def _clear_hud_ghost(self) -> None:
-        if self._hud_ghost is not None:
-            try:
-                self._hud_ghost.remove()
-            except Exception:
-                pass
-            self._hud_ghost = None
-
     def _on_press(self, event: Any) -> None:
         if self._dataset is None:
             return
@@ -1365,11 +1723,23 @@ class MapCanvasWidget(QWidget):
         if event.button == 1 and event.x is not None and event.y is not None:
             hit = self.hud_hit_test(float(event.x), float(event.y))
             if hit is not None and hit in self._hud_rects:
-                rx, ry, _rw, _rh = self._hud_rects[hit]
+                rx, ry, rw, rh = self._hud_rects[hit]
                 self._dragging_hud = hit
                 self._hud_drag_start_px = (float(event.x), float(event.y))
                 self._hud_drag_start_pos = (rx, ry)
-                self._clear_hud_ghost()
+
+                # Grab live Qt pixmap snapshot of HUD for 60-120 FPS native overlay dragging (0 Matplotlib redraws!)
+                bbox = self._hud_display_bbox(hit, (rx, ry, rw, rh))
+                if bbox is not None:
+                    qrectf = self._mpl_bbox_to_qt_rectf(*bbox)
+                    clamped_qrect = qrectf.toAlignedRect().intersected(self.canvas.rect())
+                    pix: QPixmap | None = None
+                    if clamped_qrect.width() >= 4 and clamped_qrect.height() >= 4:
+                        try:
+                            pix = self.canvas.grab(clamped_qrect)
+                        except Exception:
+                            pix = None
+                    self._drag_overlay.begin_drag(pix, qrectf, _HUD_LABELS_CN.get(hit, hit))
                 self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
                 return
 
@@ -1402,7 +1772,7 @@ class MapCanvasWidget(QWidget):
         if self._dataset is None:
             return
 
-        # Active HUD drag
+        # Active HUD drag -> update native Qt _HudDragOverlay ONLY (ZERO Matplotlib redraws during motion!)
         if (
             self._dragging_hud is not None
             and self._hud_drag_start_px is not None
@@ -1427,11 +1797,9 @@ class MapCanvasWidget(QWidget):
                     )
                     self._hud_positions[name] = (nx, ny)
                     self._hud_rects[name] = (nx, ny, w, h)
-                    if self._cax is not None:
-                        self._cax.set_position([nx, ny, w, h])
-                    if self._cbar_bg_patch is not None:
-                        self._cbar_bg_patch.set_bounds(nx - 0.028, ny - 0.056, w + 0.056, h + 0.070)
-                    self.canvas.draw_idle()
+                    bbox = self._hud_display_bbox(name, (nx, ny, w, h))
+                    if bbox is not None:
+                        self._drag_overlay.move_to(self._mpl_bbox_to_qt_rectf(*bbox))
             else:
                 ab = self._ax.get_window_extent()
                 if ab.width > 1 and ab.height > 1:
@@ -1440,27 +1808,9 @@ class MapCanvasWidget(QWidget):
                     )
                     self._hud_positions[name] = (nx, ny)
                     self._hud_rects[name] = (nx, ny, w, h)
-                    if name == "ipf_key" and self._key_ax is not None:
-                        ap = self._ax.get_position()
-                        self._key_ax.set_position(
-                            [ap.x0 + nx * ap.width, ap.y0 + ny * ap.height, w * ap.width, h * ap.height]
-                        )
-                    else:
-                        self._clear_hud_ghost()
-                        ghost = Rectangle(
-                            (nx, ny),
-                            w,
-                            h,
-                            transform=self._ax.transAxes,
-                            facecolor=(0.22, 0.74, 0.97, 0.20),
-                            edgecolor="#38BDF8",
-                            linewidth=1.6,
-                            linestyle="--",
-                            zorder=35,
-                        )
-                        self._ax.add_patch(ghost)
-                        self._hud_ghost = ghost
-                    self.canvas.draw_idle()
+                    bbox = self._hud_display_bbox(name, (nx, ny, w, h))
+                    if bbox is not None:
+                        self._drag_overlay.move_to(self._mpl_bbox_to_qt_rectf(*bbox))
             return
 
         if self._panning and self._pan_start_px is not None and self._pan_start_lim is not None:
@@ -1544,7 +1894,7 @@ class MapCanvasWidget(QWidget):
             self._hud_drag_start_px = None
             self._hud_drag_start_pos = None
             self._hovering_hud = False
-            self._clear_hud_ghost()
+            self._drag_overlay.clear()
             self.set_tool_mode(self._tool_mode)
             self.render()
             return

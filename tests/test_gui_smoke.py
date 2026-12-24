@@ -787,3 +787,203 @@ def test_movable_hud_elements_drag_export_and_reset(qapp, tmp_path: Path):
     finally:
         win.close()
         _pump(4)
+
+
+def test_hud_smooth_drag_scale_alpha_and_popover(qapp, tmp_path: Path):
+    """Verify zero-redraw native Qt HUD dragging, scaling, bg_alpha, Shift+scroll, popover, export & reset."""
+    from types import SimpleNamespace
+
+    shot_env = os.environ.get("OPENCRYSTAL_SCREENSHOT_DIR", "").strip()
+    shot_dir = Path(shot_env) if shot_env else tmp_path
+
+    def _hud_center_display(mc, name: str) -> tuple[float, float]:
+        rx, ry, rw, rh = mc._hud_rects[name]
+        tr = mc.figure.transFigure if name == "colorbar" else mc._ax.transAxes
+        p0 = tr.transform((rx, ry))
+        p1 = tr.transform((rx + rw, ry + rh))
+        return float(0.5 * (p0[0] + p1[0])), float(0.5 * (p0[1] + p1[1]))
+
+    win = MainWindow(theme_mode="dark")
+    try:
+        win.resize(1520, 920)
+        win.show()
+        win.load_ctf_sync(DEMO_CTF)
+        _pump(10)
+
+        mc = win.map_canvas
+
+        # --- 1. Zero-redraw spy test during multi-step drag across ipf_key, scalebar, triad, colorbar ---
+        render_calls = 0
+        draw_idle_calls = 0
+        orig_render_into = mc._render_into_figure
+        orig_draw_idle = mc.canvas.draw_idle
+
+        def _spy_render(*args, **kwargs):
+            nonlocal render_calls
+            render_calls += 1
+            return orig_render_into(*args, **kwargs)
+
+        def _spy_draw_idle(*args, **kwargs):
+            nonlocal draw_idle_calls
+            draw_idle_calls += 1
+            return orig_draw_idle(*args, **kwargs)
+
+        mc._render_into_figure = _spy_render
+        mc.canvas.draw_idle = _spy_draw_idle
+
+        def _assert_zero_redraw_drag(name: str, dx_total: float, dy_total: float) -> None:
+            nonlocal render_calls, draw_idle_calls
+            mc.canvas.draw()
+            _pump(4)
+            cx, cy = _hud_center_display(mc, name)
+            assert mc.hud_hit_test(cx, cy) == name
+
+            render_calls = 0
+            draw_idle_calls = 0
+            mc._on_press(SimpleNamespace(button=1, x=cx, y=cy, inaxes=mc._ax, xdata=50.0, ydata=50.0))
+            assert mc._dragging_hud == name
+            assert mc._drag_overlay.isVisible() is True
+            overlay_rects = [mc._drag_overlay._rect]
+
+            for step in range(1, 6):
+                frac = step / 5.0
+                mc._on_motion(
+                    SimpleNamespace(
+                        button=1,
+                        x=cx + dx_total * frac,
+                        y=cy + dy_total * frac,
+                        inaxes=mc._ax,
+                        xdata=50.0,
+                        ydata=50.0,
+                    )
+                )
+                overlay_rects.append(mc._drag_overlay._rect)
+
+            # ZERO full figure redraws or draw_idle calls during motion!
+            assert render_calls == 0, f"Expected 0 _render_into_figure calls during {name} motion, got {render_calls}"
+            assert draw_idle_calls == 0, f"Expected 0 draw_idle calls during {name} motion, got {draw_idle_calls}"
+            assert overlay_rects[-1] != overlay_rects[0], f"Overlay rect did not move during {name} drag"
+
+            # Exactly 1 render commit on release, and overlay hides
+            mc._on_release(
+                SimpleNamespace(button=1, x=cx + dx_total, y=cy + dy_total, inaxes=mc._ax, xdata=50.0, ydata=50.0)
+            )
+            assert mc._dragging_hud is None
+            assert mc._drag_overlay.isVisible() is False
+            assert render_calls == 1, f"Expected exactly 1 render commit on {name} release, got {render_calls}"
+            _pump(4)
+
+        win.set_map_mode("IPF-Z")
+        _pump(6)
+        _assert_zero_redraw_drag("ipf_key", -120.0, -70.0)
+        _assert_zero_redraw_drag("scalebar", -100.0, 60.0)
+        _assert_zero_redraw_drag("triad", 70.0, 80.0)
+
+        win.set_map_mode("KAM")
+        _pump(6)
+        _assert_zero_redraw_drag("colorbar", 30.0, 200.0)
+
+        # Restore spied methods cleanly
+        mc._render_into_figure = orig_render_into
+        mc.canvas.draw_idle = orig_draw_idle
+
+        # --- 2. Scale [0.5, 2.0] and bg_alpha [0.0, 1.0] clamping across all 5 HUDs ---
+        for hud in ("scalebar", "triad", "ipf_key", "legend", "colorbar"):
+            mc.set_hud_scale(hud, 0.1)
+            assert mc.get_hud_scale(hud) == pytest.approx(0.5)
+            mc.set_hud_scale(hud, 5.0)
+            assert mc.get_hud_scale(hud) == pytest.approx(2.0)
+            mc.set_hud_scale(hud, 1.0)
+
+            mc.set_hud_bg_alpha(hud, -0.5)
+            assert mc.get_hud_bg_alpha(hud) == pytest.approx(0.0)
+            mc.set_hud_bg_alpha(hud, 1.8)
+            assert mc.get_hud_bg_alpha(hud) == pytest.approx(1.0)
+
+        # --- 3. Transparent bg_alpha=0.0 on colorbar (no backing pill) and ipf_key (spines hidden) ---
+        win.set_map_mode("KAM")
+        mc.set_hud_position("colorbar", 0.22, 0.45)
+        mc.set_hud_bg_alpha("colorbar", 0.0)
+        _pump(6)
+        assert getattr(mc, "_cbar_bg_patch", None) is None
+
+        win.set_map_mode("IPF-Z")
+        mc.set_hud_bg_alpha("ipf_key", 0.0)
+        _pump(6)
+        assert mc._key_ax is not None
+        assert all(not sp.get_visible() for sp in mc._key_ax.spines.values())
+        assert mc._key_ax.get_facecolor()[3] == pytest.approx(0.0, abs=1e-3)
+
+        # --- 4. Shift + Mouse Wheel quick hover resize (without zooming map) ---
+        mc.canvas.draw()
+        _pump(4)
+        xlim_before = mc._ax.get_xlim()
+        scale_before = mc.get_hud_scale("ipf_key")
+        ix, iy = _hud_center_display(mc, "ipf_key")
+        mc._on_scroll(
+            SimpleNamespace(button="up", key="shift", x=ix, y=iy, inaxes=mc._ax, xdata=50.0, ydata=50.0)
+        )
+        _pump(4)
+        assert mc.get_hud_scale("ipf_key") > scale_before * 1.05
+        assert mc._ax.get_xlim() == xlim_before, "Shift+scroll over HUD must not zoom map"
+
+        # --- 5. Popover controls (`标注样式`) ---
+        idx_cb = mc.combo_hud_target.findData("colorbar")
+        assert idx_cb >= 0
+        mc.combo_hud_target.setCurrentIndex(idx_cb)
+        mc.slider_hud_scale.setValue(75)
+        mc.slider_hud_alpha.setValue(60)
+        time.sleep(0.06)
+        _pump(8)
+        assert mc.get_hud_scale("colorbar") == pytest.approx(0.75, abs=0.02)
+        assert mc.get_hud_bg_alpha("colorbar") == pytest.approx(0.60, abs=0.02)
+
+        # --- 6. Capture Screenshot 1: Light theme IPF-Z with enlarged transparent IPF key + semi-transparent scalebar/triad ---
+        mc.reset_hud_all()
+        win.set_theme("light")
+        win.set_map_mode("IPF-Z")
+        win.set_bc_blend(0.35)
+        win.set_overlay_enabled("HAGB", True)
+        win.set_overlay_enabled("CSL3", True)
+        mc.set_hud_scale("ipf_key", 1.25)
+        mc.set_hud_bg_alpha("ipf_key", 0.0)
+        mc.set_hud_position("ipf_key", 0.65, 0.62)
+        mc.set_hud_scale("scalebar", 1.30)
+        mc.set_hud_bg_alpha("scalebar", 0.45)
+        mc.set_hud_position("scalebar", 0.56, 0.06)
+        mc.set_hud_scale("triad", 1.30)
+        mc.set_hud_bg_alpha("triad", 0.45)
+        mc.set_hud_position("triad", 0.04, 0.06)
+        win.plots_panel.tabs.setCurrentIndex(0)
+        win.plots_panel.set_stats_submode("overview")
+        _grab_window(win, shot_dir / "gui_hud_style_light_ipfz.png")
+
+        # Export preserves custom HUD scale/alpha/position
+        exp_light = tmp_path / "export_hud_style_light.png"
+        mc.export_figure(str(exp_light), dpi=150)
+        assert exp_light.exists() and exp_light.stat().st_size > 15_000
+
+        # --- 7. Capture Screenshot 2: Dark theme KAM with shrunk floating colorbar (0.65, alpha=0.60) ---
+        mc.reset_hud_all()
+        win.set_theme("dark")
+        win.set_map_mode("KAM")
+        win.set_bc_blend(0.20)
+        mc.set_hud_scale("colorbar", 0.65)
+        mc.set_hud_bg_alpha("colorbar", 0.60)
+        mc.set_hud_position("colorbar", 0.54, 0.80)
+        mc.set_hud_scale("scalebar", 1.15)
+        mc.set_hud_bg_alpha("scalebar", 0.65)
+        mc.set_hud_scale("triad", 1.15)
+        mc.set_hud_bg_alpha("triad", 0.65)
+        _grab_window(win, shot_dir / "gui_hud_style_dark_kam.png")
+
+        # --- 8. reset_hud_all restores positions, scales, and bg_alphas to defaults ---
+        mc.reset_hud_all()
+        _pump(4)
+        for hud in ("scalebar", "triad", "ipf_key", "legend", "colorbar"):
+            assert mc.get_hud_position(hud) is None
+            assert mc.get_hud_scale(hud) == pytest.approx(1.0)
+            assert mc.get_hud_bg_alpha(hud) > 0.70
+    finally:
+        win.close()
+        _pump(4)

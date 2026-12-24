@@ -242,8 +242,8 @@ class PlotsPanelWidget(QWidget):
         ov_strip = QFrame()
         ov_strip.setObjectName("ToggleStrip")
         ov_lay = QHBoxLayout(ov_strip)
-        ov_lay.setContentsMargins(7, 3, 7, 3)
-        ov_lay.setSpacing(7)
+        ov_lay.setContentsMargins(6, 3, 6, 3)
+        ov_lay.setSpacing(10)
         for key, lbl in [
             ("misori_corr", "相邻点"),
             ("misori_uncorr", "非相邻"),

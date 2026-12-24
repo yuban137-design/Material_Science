@@ -793,7 +793,7 @@ class MainWindow(QMainWindow):
         self.map_canvas.set_dataset(dataset, reset_view=reset_view)
         self.plots_panel.set_dataset(dataset)
         self.map_canvas.set_readout_text(
-            f"{dataset.nx}×{dataset.ny} · {dataset.x_step:.3g} µm · {dataset.indexing_rate * 100:.1f}%"
+            f"{dataset.nx}×{dataset.ny} · {dataset.indexing_rate * 100:.1f}%"
         )
 
         self._analysis_gen += 1
@@ -848,7 +848,7 @@ class MainWindow(QMainWindow):
             self.map_canvas.set_dataset(ds_loaded, reset_view=True)
             self.plots_panel.set_dataset(ds_loaded)
             self.map_canvas.set_readout_text(
-                f"{ds_loaded.nx}×{ds_loaded.ny} · {ds_loaded.x_step:.3g} µm · {ds_loaded.indexing_rate * 100:.1f}%"
+                f"{ds_loaded.nx}×{ds_loaded.ny} · {ds_loaded.indexing_rate * 100:.1f}%"
             )
             self._apply_analysis_bundle(bundle)
 
