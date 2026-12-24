@@ -562,7 +562,8 @@ class PlotsPanelWidget(QWidget):
         ax.set_title(f"晶粒尺寸分布 (N={stats.get('n_grains', len(ecd))}, ASTM G={astm:.2f})", fontsize=9.8, fontweight="bold")
         ax.set_xlabel("等效圆直径 ECD (µm)", fontsize=8.8)
         ax.set_ylabel("晶粒数", fontsize=8.8)
-        ax.legend(loc="upper right", fontsize=7.8, framealpha=0.85)
+        leg = ax.legend(loc="upper right", fontsize=7.8, framealpha=0.90)
+        leg.set_zorder(20)
 
     def _plot_misorientation(self, ax: Any) -> None:
         pal = self._palette
@@ -592,7 +593,8 @@ class PlotsPanelWidget(QWidget):
 
         max_ang = float(data.get("max_angle", 65.0))
         ax.set_xlim(0.0, max(64.0, max_ang + 1.5))
-        ax.legend(loc="upper left", fontsize=7.6, framealpha=0.85)
+        leg = ax.legend(loc="upper left", fontsize=7.6, framealpha=0.90)
+        leg.set_zorder(20)
 
     def _plot_gb_fractions(self, ax: Any) -> None:
         pal = self._palette
@@ -690,7 +692,8 @@ class PlotsPanelWidget(QWidget):
         ax.set_title(f"{choice} 概率密度分布 (N={vals.size:,})", fontsize=10, fontweight="bold")
         ax.set_xlabel(xlabel, fontsize=9)
         ax.set_ylabel("概率密度", fontsize=9)
-        ax.legend(loc="upper right", fontsize=8.2, framealpha=0.85)
+        leg = ax.legend(loc="upper right", fontsize=8.2, framealpha=0.90)
+        leg.set_zorder(20)
 
     # ------------------------------------------------------------------
     # Render Tab 2: Texture (PF / IPF / ODF)
@@ -772,18 +775,18 @@ class PlotsPanelWidget(QWidget):
                 ax.contourf(gx, gy, mud, levels=levels, cmap=cmap, norm=norm, extend="max")
                 ax.contour(gx, gy, mud, levels=levels[::2], colors="#0F172A" if not pal.is_dark else "#FFFFFF", linewidths=0.35, alpha=0.38)
 
-            # Unit circle & reference crosshairs
-            ax.plot(cx, cy, color=pal.mpl_text, lw=1.15)
-            ax.plot([-1.0, 1.0], [0.0, 0.0], color=pal.text_muted, lw=0.6, ls=":")
-            ax.plot([0.0, 0.0], [-1.0, 1.0], color=pal.text_muted, lw=0.6, ls=":")
-            ax.text(1.06, 0.0, "RD", color=pal.text_secondary, fontsize=7.5, va="center", ha="left")
-            ax.text(0.0, 1.06, "TD", color=pal.text_secondary, fontsize=7.5, va="bottom", ha="center")
+            # Unit circle & reference crosshairs (above contours/scatter)
+            ax.plot(cx, cy, color=pal.mpl_text, lw=1.15, zorder=10)
+            ax.plot([-1.0, 1.0], [0.0, 0.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
+            ax.plot([0.0, 0.0], [-1.0, 1.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
+            ax.text(1.06, 0.0, "RD", color=pal.text_secondary, fontsize=7.5, va="center", ha="left", zorder=11)
+            ax.text(0.0, 1.06, "TD", color=pal.text_secondary, fontsize=7.5, va="bottom", ha="center", zorder=11)
 
             lbl = str(res.get("hkl_label", res.get("hkl", "")))
             ax.set_title(lbl, fontsize=10, fontweight="bold", color=pal.mpl_text, pad=8)
 
         if style == "contour":
-            cax = fig.add_axes([0.16, 0.12, 0.68, 0.032])
+            cax = fig.add_axes([0.16, 0.12, 0.68, 0.032], zorder=20)
             sm = cm.ScalarMappable(norm=norm, cmap=cmap)
             sm.set_array([])
             cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
@@ -842,7 +845,7 @@ class PlotsPanelWidget(QWidget):
                 ax.contourf(gx, gy, mud, levels=levels, cmap=cmap, norm=norm, extend="max")
                 ax.contour(gx, gy, mud, levels=levels[::2], colors="#0F172A" if not pal.is_dark else "#FFFFFF", linewidths=0.35, alpha=0.38)
 
-            ax.plot(bx, by, color=pal.mpl_text, lw=1.25)
+            ax.plot(bx, by, color=pal.mpl_text, lw=1.25, zorder=10)
 
             xmin, xmax = float(np.min(bx)), float(np.max(bx))
             ymin, ymax = float(np.min(by)), float(np.max(by))
@@ -860,13 +863,13 @@ class PlotsPanelWidget(QWidget):
                     tx, ty, ha, va = fx, fy - span * 0.08, "left", "top"
                 else:
                     tx, ty, ha, va = fx, fy - span * 0.08, "right", "top"
-                ax.text(tx, ty, str(vlbl), color=pal.mpl_text, fontsize=7.2, fontweight="bold", ha=ha, va=va)
+                ax.text(tx, ty, str(vlbl), color=pal.mpl_text, fontsize=7.2, fontweight="bold", ha=ha, va=va, zorder=11)
 
             rdir = str(res.get("ref_dir", ""))
             ax.set_title(dir_names.get(rdir, rdir), fontsize=9.5, fontweight="bold", color=pal.mpl_text, pad=10)
 
         if style == "contour":
-            cax = fig.add_axes([0.16, 0.12, 0.68, 0.032])
+            cax = fig.add_axes([0.16, 0.12, 0.68, 0.032], zorder=20)
             sm = cm.ScalarMappable(norm=norm, cmap=cmap)
             sm.set_array([])
             cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
@@ -927,7 +930,7 @@ class PlotsPanelWidget(QWidget):
                 ax.set_yticklabels([])
             ax.set_title(f"φ₂ = {phi2_val:g}°", fontsize=9.8, fontweight="bold", color=pal.mpl_text, pad=6)
 
-        cax = fig.add_axes([0.16, 0.11, 0.68, 0.032])
+        cax = fig.add_axes([0.16, 0.11, 0.68, 0.032], zorder=20)
         sm = cm.ScalarMappable(norm=norm, cmap=cmap)
         sm.set_array([])
         cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
@@ -976,8 +979,8 @@ class PlotsPanelWidget(QWidget):
         ax = fig.add_axes([0.13, 0.12, 0.73, 0.74])
         style_matplotlib_axes(ax, pal, grid=True)
 
-        l1 = ax.plot(dist, p2p, color="#38BDF8", lw=1.7, label="点对点取向差 (P2P)")
-        l2 = ax.plot(dist, p2o, color="#F59E0B", lw=1.6, ls="--", label="相对起点取向差 (P2O)")
+        l1 = ax.plot(dist, p2p, color="#38BDF8", lw=1.7, label="点对点取向差 (P2P)", zorder=6)
+        l2 = ax.plot(dist, p2o, color="#F59E0B", lw=1.6, ls="--", label="相对起点取向差 (P2O)", zorder=7)
         ax.set_xlabel("沿剖面线距离 (µm)", fontsize=9.0)
         ax.set_ylabel("取向差角 (°)", fontsize=9.0, color=pal.mpl_text)
         ax.set_xlim(0.0, max(float(dist[-1]), 1e-3))
@@ -986,7 +989,7 @@ class PlotsPanelWidget(QWidget):
 
         # Reference Σ3 line if data crosses ~60 deg
         if max_p2p >= 50.0 or max_p2o >= 50.0:
-            ax.axhline(60.0, color="#FF2A5F", lw=0.95, ls=":", alpha=0.85)
+            ax.axhline(60.0, color="#FF2A5F", lw=0.95, ls=":", alpha=0.85, zorder=8)
             ax.text(
                 dist[-1] * 0.94,
                 60.9,
@@ -996,7 +999,8 @@ class PlotsPanelWidget(QWidget):
                 fontweight="bold",
                 ha="right",
                 va="bottom",
-                bbox={"facecolor": pal.mpl_ax_bg, "edgecolor": "none", "alpha": 0.78, "pad": 1.2},
+                zorder=15,
+                bbox={"facecolor": pal.mpl_ax_bg, "edgecolor": "none", "alpha": 0.85, "pad": 1.4},
             )
 
         ax2 = ax.twinx()
@@ -1004,14 +1008,22 @@ class PlotsPanelWidget(QWidget):
         ax2.spines["top"].set_visible(False)
         ax2.spines["left"].set_visible(False)
         ax2.spines["bottom"].set_visible(False)
-        l3 = ax2.plot(dist, bc, color="#94A3B8", lw=1.1, alpha=0.65, label="带衬度 (BC)")
-        ax2.fill_between(dist, bc, np.nanmin(bc) if np.any(np.isfinite(bc)) else 0, color="#94A3B8", alpha=0.10)
+        l3 = ax2.plot(dist, bc, color="#94A3B8", lw=1.1, alpha=0.65, label="带衬度 (BC)", zorder=3)
+        ax2.fill_between(dist, bc, np.nanmin(bc) if np.any(np.isfinite(bc)) else 0, color="#94A3B8", alpha=0.10, zorder=2)
         ax2.set_ylabel("带衬度 BC", fontsize=8.8, color="#94A3B8")
         ax2.tick_params(axis="y", colors="#94A3B8", labelsize=8.0)
 
+        # Keep primary misorientation axes (P2P/P2O, Σ3 badge, legend) strictly above secondary BC axes
+        ax2.set_zorder(1)
+        ax2.patch.set_visible(True)
+        ax2.patch.set_facecolor(pal.mpl_ax_bg)
+        ax.set_zorder(2)
+        ax.patch.set_visible(False)
+
         lines = l1 + l2 + l3
         labels = [ln.get_label() for ln in lines]
-        ax.legend(lines, labels, loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=2, fontsize=7.8, framealpha=0.88)
+        leg = ax.legend(lines, labels, loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=2, fontsize=7.8, framealpha=0.90)
+        leg.set_zorder(20)
         self.line_canvas.draw_idle()
 
     # ------------------------------------------------------------------

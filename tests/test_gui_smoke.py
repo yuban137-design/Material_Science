@@ -377,3 +377,121 @@ def test_file_open_event_psn_args_and_app_icon(qapp, tmp_path: Path):
         qapp._pending_files.clear()
         win.close()
         _pump(4)
+
+
+def test_overlay_and_hud_zorder_hierarchy(qapp, tmp_path: Path):
+    """Regression test: boundaries/markers stay clipped below HUD pills, IPF key inset, and scalar colorbar."""
+    from matplotlib.collections import LineCollection
+    from matplotlib.patches import FancyBboxPatch
+
+    shot_env = os.environ.get("OPENCRYSTAL_SCREENSHOT_DIR", "").strip()
+    shot_dir = Path(shot_env) if shot_env else tmp_path
+
+    win = MainWindow(theme_mode="dark")
+    try:
+        win.resize(1520, 920)
+        win.show()
+        win.load_ctf_sync(DEMO_CTF)
+        _pump(8)
+
+        # Enable ALL 9 boundary & CSL overlays simultaneously
+        all_overlays = ("LAGB", "HAGB", "Phase", "CSL3", "CSL5", "CSL7", "CSL9", "CSL11", "CSL27")
+        for key in all_overlays:
+            win.set_overlay_enabled(key, True)
+
+        # Select a grain near the top-right + crosshair + Line Profile crossing directly behind the IPF-Z card
+        win.set_map_mode("IPF-Z")
+        win.set_bc_blend(0.35)
+        gr = win._grain_result
+        assert gr is not None and gr.n_grains > 0
+        # Pick grain whose centroid is closest to top-right corner (row ~ 20, col ~ 190)
+        dists = np.hypot(gr.grain_centroid_yx[:, 0] - 20.0, gr.grain_centroid_yx[:, 1] - 190.0)
+        tr_gid = int(gr.grain_ids[int(np.argmin(dists))])
+        win._on_grain_selected(tr_gid)
+        win.draw_line_profile(35.0, 125.0, 205.0, 18.0)
+        win.plots_panel.tabs.setCurrentIndex(0)
+        _pump(10)
+
+        ax = win.map_canvas._ax
+        key_ax = win.map_canvas._key_ax
+        assert ax is not None
+        assert key_ax is not None, "IPF-Z must render floating IPF key inset"
+        assert key_ax.get_zorder() > ax.get_zorder()
+        assert key_ax.get_zorder() >= 30
+
+        # Every collection (boundaries, grain outline, scatter endpoints) must be clipped & below IPF key + HUD
+        line_colls = [c for c in ax.collections if isinstance(c, LineCollection)]
+        assert len(line_colls) >= 3, "Expected active LAGB/HAGB/CSL/grain LineCollections"
+        data_zorders: list[float] = []
+        for coll in ax.collections:
+            assert coll.get_clip_on() is True
+            assert coll.get_zorder() < key_ax.get_zorder()
+            data_zorders.append(float(coll.get_zorder()))
+
+        # Separate data-space lines (crosshair, line profile) from axes-space HUD lines (scalebar, triad)
+        hud_zorders: list[float] = []
+        for ln in ax.lines:
+            if ln.get_transform() == ax.transAxes:
+                hud_zorders.append(float(ln.get_zorder()))
+            else:
+                assert ln.get_clip_on() is True
+                assert ln.get_zorder() < key_ax.get_zorder()
+                data_zorders.append(float(ln.get_zorder()))
+
+        for patch in ax.patches:
+            if isinstance(patch, FancyBboxPatch) or patch.get_transform() == ax.transAxes:
+                hud_zorders.append(float(patch.get_zorder()))
+            else:
+                assert patch.get_clip_on() is True
+                assert patch.get_zorder() < key_ax.get_zorder()
+                data_zorders.append(float(patch.get_zorder()))
+
+        for txt in ax.texts:
+            if txt.get_transform() == ax.transAxes:
+                hud_zorders.append(float(txt.get_zorder()))
+            else:
+                assert txt.get_clip_on() is True
+                assert txt.get_zorder() < key_ax.get_zorder()
+                data_zorders.append(float(txt.get_zorder()))
+
+        assert len(hud_zorders) >= 4, "Expected HUD pills (scalebar & triad)"
+        assert min(hud_zorders) > max(data_zorders), (
+            f"HUD zorders ({min(hud_zorders)}) must strictly exceed data overlay zorders ({max(data_zorders)})"
+        )
+        assert key_ax.get_zorder() > max(hud_zorders)
+
+        # Capture visual stress-test screenshot (saved to artifact dir when OPENCRYSTAL_SCREENSHOT_DIR is set)
+        _grab_window(win, shot_dir / "gui_zorder_stress_ipfz.png")
+
+        # export_figure() must not clobber live _key_ax reference
+        exp_path = tmp_path / "zorder_export.png"
+        win.map_canvas.export_figure(exp_path, dpi=150)
+        assert exp_path.exists()
+        assert win.map_canvas._key_ax is key_ax
+
+        # Discrete legend (Rex) HUD pill must also sit strictly above all boundary/marker overlays
+        win.set_map_mode("Rex")
+        _pump(6)
+        rex_ax = win.map_canvas._ax
+        assert rex_ax is not None
+        rex_pills = [p for p in rex_ax.patches if isinstance(p, FancyBboxPatch)]
+        assert len(rex_pills) >= 3, "Expected scalebar, triad, and Rex discrete legend pills"
+        rex_data_max = max(float(c.get_zorder()) for c in rex_ax.collections)
+        assert min(float(p.get_zorder()) for p in rex_pills) > rex_data_max
+
+        # Scalar maps (KAM, GND, Schmid): colorbar cax strictly above ax & all LineCollections clipped
+        for scalar_mode in ("KAM", "GND", "Schmid"):
+            win.set_map_mode(scalar_mode)
+            _pump(6)
+            s_ax = win.map_canvas._ax
+            cax = win.map_canvas._cax
+            assert s_ax is not None and cax is not None, f"Missing ax/cax for {scalar_mode}"
+            assert cax.get_zorder() > s_ax.get_zorder(), f"{scalar_mode} cax zorder must exceed ax zorder"
+            s_lcs = [c for c in s_ax.collections if isinstance(c, LineCollection)]
+            assert len(s_lcs) >= 2
+            for lc in s_lcs:
+                assert lc.get_clip_on() is True
+                assert lc.get_zorder() < 20
+    finally:
+        win.close()
+        _pump(4)

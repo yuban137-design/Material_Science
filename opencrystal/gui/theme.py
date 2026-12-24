@@ -212,6 +212,7 @@ def apply_matplotlib_theme(palette: ThemePalette) -> None:
 def style_matplotlib_axes(ax: Any, palette: ThemePalette, grid: bool = True) -> None:
     """Style a single Matplotlib Axes to match the active theme palette."""
     ax.set_facecolor(palette.mpl_ax_bg)
+    ax.set_axisbelow(True)
     ax.title.set_color(palette.mpl_text)
     ax.xaxis.label.set_color(palette.mpl_text)
     ax.yaxis.label.set_color(palette.mpl_text)

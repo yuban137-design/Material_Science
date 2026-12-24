@@ -700,18 +700,29 @@ class MapCanvasWidget(QWidget):
 
         fig.clear()
         fig.set_facecolor(pal.mpl_fig_bg)
+        if fig is self.figure:
+            self._cax = None
+            self._key_ax = None
 
         is_scalar = bool(meta["is_scalar"])
         has_cbar = is_scalar and include_key and meta["cmap"] is not None
 
-        # Layout axes cleanly with zero clipping or overlap
+        # Explicit z-order hierarchy:
+        #   0      : main map axes `ax`
+        #   1      : base map image (`imshow`)
+        #   3..6.5 : boundary LineCollections (LAGB=3, HAGB=4, Phase=5, CSL27..CSL3=6.0..6.5), clip_on=True
+        #   8..9   : selected grain highlight LineCollections, clip_on=True
+        #   11..14 : crosshair & Line Profile A–B markers/labels, clip_on=True
+        #   15..16 : interactive drag previews, clip_on=True
+        #   20..24 : in-axes HUD pills (scalebar, RD/TD/ND triad, discrete legend)
+        #   30     : floating IPF Color Key inset & horizontal scalar colorbar `cax`
         top_margin = 0.065 if include_title else 0.025
         bot_margin = 0.145 if has_cbar else 0.03
         ax_height = max(0.2, 1.0 - top_margin - bot_margin)
-        ax = fig.add_axes([0.02, bot_margin, 0.96, ax_height])
+        ax = fig.add_axes([0.02, bot_margin, 0.96, ax_height], zorder=0)
         ax.set_facecolor(pal.mpl_ax_bg)
 
-        ax.imshow(rgb, origin="upper", interpolation="nearest", aspect="equal")
+        ax.imshow(rgb, origin="upper", interpolation="nearest", aspect="equal", zorder=1)
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
@@ -737,30 +748,30 @@ class MapCanvasWidget(QWidget):
             mask = self._grain_result.grain_id_map == self._selected_grain_id
             segs = _extract_mask_outline_segments(mask)
             if segs.shape[0] > 0:
-                ax.add_collection(LineCollection(segs, colors="#000000", linewidths=3.0, zorder=8))
-                ax.add_collection(LineCollection(segs, colors="#38BDF8", linewidths=1.6, zorder=9))
+                ax.add_collection(LineCollection(segs, colors="#000000", linewidths=3.0, zorder=8, clip_on=True))
+                ax.add_collection(LineCollection(segs, colors="#38BDF8", linewidths=1.6, zorder=9, clip_on=True))
 
         # Crosshair marker
         if include_markers and self._crosshair_rc is not None:
             r, c = self._crosshair_rc
             arm = max(3.5, min(ds.nx, ds.ny) * 0.028)
-            ax.plot([c - arm, c + arm], [r, r], color="#000000", lw=2.4, zorder=11)
-            ax.plot([c, c], [r - arm, r + arm], color="#000000", lw=2.4, zorder=11)
-            ax.plot([c - arm, c + arm], [r, r], color="#38BDF8", lw=1.25, zorder=12)
-            ax.plot([c, c], [r - arm, r + arm], color="#38BDF8", lw=1.25, zorder=12)
+            ax.plot([c - arm, c + arm], [r, r], color="#000000", lw=2.4, zorder=11, clip_on=True)
+            ax.plot([c, c], [r - arm, r + arm], color="#000000", lw=2.4, zorder=11, clip_on=True)
+            ax.plot([c - arm, c + arm], [r, r], color="#38BDF8", lw=1.25, zorder=12, clip_on=True)
+            ax.plot([c, c], [r - arm, r + arm], color="#38BDF8", lw=1.25, zorder=12, clip_on=True)
             ax.add_patch(
-                Circle((c, r), radius=max(1.5, arm * 0.32), fill=False, edgecolor="#FDE047", lw=1.3, zorder=13)
+                Circle((c, r), radius=max(1.5, arm * 0.32), fill=False, edgecolor="#FDE047", lw=1.3, zorder=13, clip_on=True)
             )
 
         # Line Profile overlay
         if include_markers and self._line_coords is not None:
             x0, y0, x1, y1 = self._line_coords
-            ax.plot([x0, x1], [y0, y1], color="#000000", lw=2.8, linestyle="-", zorder=11)
-            ax.plot([x0, x1], [y0, y1], color="#FACC15", lw=1.6, linestyle="--", zorder=12)
-            ax.scatter([x0, x1], [y0, y1], s=32, c=["#22C55E", "#EF4444"], edgecolors="#000000", linewidths=0.8, zorder=13)
-            ax.text(x0 + 1.5, y0 - 2.0, "A", color="#22C55E", fontsize=9, fontweight="bold", zorder=14,
+            ax.plot([x0, x1], [y0, y1], color="#000000", lw=2.8, linestyle="-", zorder=11, clip_on=True)
+            ax.plot([x0, x1], [y0, y1], color="#FACC15", lw=1.6, linestyle="--", zorder=12, clip_on=True)
+            ax.scatter([x0, x1], [y0, y1], s=32, c=["#22C55E", "#EF4444"], edgecolors="#000000", linewidths=0.8, zorder=13, clip_on=True)
+            ax.text(x0 + 1.5, y0 - 2.0, "A", color="#22C55E", fontsize=9, fontweight="bold", zorder=14, clip_on=True,
                     bbox={"facecolor": "#0F172ACC", "edgecolor": "none", "pad": 1.2})
-            ax.text(x1 + 1.5, y1 - 2.0, "B", color="#EF4444", fontsize=9, fontweight="bold", zorder=14,
+            ax.text(x1 + 1.5, y1 - 2.0, "B", color="#EF4444", fontsize=9, fontweight="bold", zorder=14, clip_on=True,
                     bbox={"facecolor": "#0F172ACC", "edgecolor": "none", "pad": 1.2})
 
         # Title
@@ -795,7 +806,7 @@ class MapCanvasWidget(QWidget):
 
         # Horizontal Colorbar (bottom) for scalar maps
         if has_cbar:
-            cax = fig.add_axes([0.15, 0.072, 0.70, 0.025])
+            cax = fig.add_axes([0.15, 0.072, 0.70, 0.025], zorder=30)
             sm = cm.ScalarMappable(norm=meta["norm"], cmap=meta["cmap"])
             sm.set_array([])
             cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
@@ -822,7 +833,7 @@ class MapCanvasWidget(QWidget):
             segs = br.get_segments(min_angle=self._lagb_min, max_angle=self._hagb_min)
             if segs.shape[0] > 0:
                 ax.add_collection(
-                    LineCollection(segs, colors=st_lagb.color, linewidths=st_lagb.linewidth, alpha=0.88, zorder=3)
+                    LineCollection(segs, colors=st_lagb.color, linewidths=st_lagb.linewidth, alpha=0.88, zorder=3.0, clip_on=True)
                 )
 
         # 2. HAGB
@@ -834,7 +845,7 @@ class MapCanvasWidget(QWidget):
                 if dark_bg and not st_hagb.is_custom_color:
                     col = "#E2E8F0"
                 ax.add_collection(
-                    LineCollection(segs, colors=col, linewidths=st_hagb.linewidth, alpha=0.92, zorder=4)
+                    LineCollection(segs, colors=col, linewidths=st_hagb.linewidth, alpha=0.92, zorder=4.0, clip_on=True)
                 )
 
         # 3. Phase boundaries
@@ -843,17 +854,24 @@ class MapCanvasWidget(QWidget):
             segs = br.get_segments(phase_boundary=True)
             if segs.shape[0] > 0:
                 ax.add_collection(
-                    LineCollection(segs, colors=st_phase.color, linewidths=st_phase.linewidth, alpha=0.95, zorder=5)
+                    LineCollection(segs, colors=st_phase.color, linewidths=st_phase.linewidth, alpha=0.95, zorder=5.0, clip_on=True)
                 )
 
-        # 4. CSL Sigma boundaries (draw Sigma 3 last so twin lines stand out vividly)
-        for key in ("CSL27", "CSL11", "CSL9", "CSL7", "CSL5", "CSL3"):
+        # 4. CSL Sigma boundaries (staggered 6.0..6.5 so Sigma 3 cleanly tops other CSLs while staying below markers/HUD/IPF key)
+        for offset, key in enumerate(("CSL27", "CSL11", "CSL9", "CSL7", "CSL5", "CSL3")):
             st = self._overlays[key]
             if st.enabled and st.sigma is not None:
                 segs = br.get_segments(csl_sigma=st.sigma)
                 if segs.shape[0] > 0:
                     ax.add_collection(
-                        LineCollection(segs, colors=st.color, linewidths=st.linewidth, alpha=0.98, zorder=6)
+                        LineCollection(
+                            segs,
+                            colors=st.color,
+                            linewidths=st.linewidth,
+                            alpha=0.98,
+                            zorder=6.0 + 0.1 * offset,
+                            clip_on=True,
+                        )
                     )
 
     def _draw_scalebar(self, ax: Any) -> None:
@@ -973,17 +991,17 @@ class MapCanvasWidget(QWidget):
         except Exception:
             return
 
-        # Floating card in top-right corner of map axes
-        iax = ax.inset_axes([0.745, 0.725, 0.235, 0.25])
-        iax.set_facecolor((0.06, 0.09, 0.14, 0.84))
+        # Floating card in top-right corner of map axes (zorder=30 strictly above all boundaries, markers & HUD)
+        iax = ax.inset_axes([0.745, 0.725, 0.235, 0.25], zorder=30)
+        iax.set_facecolor((0.06, 0.09, 0.14, 0.90))
         for sp in iax.spines.values():
-            sp.set_color((0.45, 0.58, 0.75, 0.55))
-            sp.set_linewidth(0.8)
+            sp.set_color((0.45, 0.58, 0.75, 0.65))
+            sp.set_linewidth(0.85)
         iax.set_xticks([])
         iax.set_yticks([])
 
         h, w = rgba.shape[:2]
-        iax.imshow(rgba, origin="upper")
+        iax.imshow(rgba, origin="upper", zorder=1)
         pad_x_l = w * 0.22
         pad_x_r = w * 0.25
         pad_y_t = h * 0.25
@@ -1002,6 +1020,7 @@ class MapCanvasWidget(QWidget):
             fontweight="bold",
             ha="left",
             va="top",
+            zorder=3,
         )
 
         verts = info.get("vertices", []) if isinstance(info, dict) else []
@@ -1028,8 +1047,10 @@ class MapCanvasWidget(QWidget):
                 fontweight="bold",
                 ha=ha,
                 va=va,
+                zorder=3,
             )
-        self._key_ax = iax
+        if ax.figure is self.figure:
+            self._key_ax = iax
 
     def _draw_discrete_legend(self, ax: Any, items: list[tuple[tuple[int, int, int], str]]) -> None:
         if not items:
@@ -1047,9 +1068,9 @@ class MapCanvasWidget(QWidget):
             box_h,
             boxstyle="round,pad=0.008,rounding_size=0.015",
             transform=ax.transAxes,
-            facecolor=(0.06, 0.09, 0.14, 0.84),
-            edgecolor=(0.45, 0.55, 0.70, 0.50),
-            linewidth=0.75,
+            facecolor=(0.06, 0.09, 0.14, 0.90),
+            edgecolor=(0.45, 0.55, 0.70, 0.55),
+            linewidth=0.8,
             zorder=20,
         )
         ax.add_patch(pill)
@@ -1227,7 +1248,7 @@ class MapCanvasWidget(QWidget):
             self._clear_temp_drag()
             if self._tool_mode == "line":
                 (line_art,) = self._ax.plot(
-                    [x0, x], [y0, y], color="#FACC15", lw=1.8, linestyle="--", zorder=15
+                    [x0, x], [y0, y], color="#FACC15", lw=1.8, linestyle="--", zorder=15, clip_on=True
                 )
                 self._temp_artist = line_art
                 dist_um = math.hypot((x - x0) * self._dataset.x_step, (y - y0) * self._dataset.y_step)
@@ -1240,6 +1261,7 @@ class MapCanvasWidget(QWidget):
                     fontweight="bold",
                     bbox={"facecolor": "#0F172ACC", "edgecolor": "none", "pad": 1.5},
                     zorder=16,
+                    clip_on=True,
                 )
                 self.canvas.draw_idle()
             elif self._tool_mode == "crop":
@@ -1255,6 +1277,7 @@ class MapCanvasWidget(QWidget):
                     linewidth=1.5,
                     linestyle="--",
                     zorder=15,
+                    clip_on=True,
                 )
                 self._ax.add_patch(rect)
                 self._temp_artist = rect
