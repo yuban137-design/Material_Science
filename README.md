@@ -2,6 +2,18 @@
 
 **OpenCrystal** 是一款基于 Python / PySide6 构建的开源桌面级 EBSD（电子背散射衍射）数据分析平台，灵感源自 Oxford Instruments AZtecCrystal，原生支持 `.ctf` 文件读写、晶体取向分析、晶粒与特殊晶界（CSL）表征、局部应变与位错密度评估、施密特因子计算以及织构（PF / IPF / ODF）可视化。
 
+![OpenCrystal 界面预览（IPF-Z + BC 叠加 + CSL Σ3 + 3D 晶胞 + 显微组织统计）](docs/images/01_overview_ipfz_stats.png)
+
+---
+
+## 文档导航 / Documentation
+
+| 文档 | 内容简介 | 适用读者 |
+| :--- | :--- | :--- |
+| **[软件使用说明书 (`docs/USER_MANUAL.md`)](docs/USER_MANUAL.md)** | 图文并茂的桌面操作手册：安装启动、界面导览、14 种成图详解、非破坏性数据清理、典型材料分析 SOP、论文出图与 FAQ | 所有使用桌面端 GUI 的材料与冶金科研人员 |
+| **[算法与晶体学原理手册 (`docs/SCIENTIFIC_REFERENCE.md`)](docs/SCIENTIFIC_REFERENCE.md)** | Bunge ZXZ 约定、四元数同态、Grimmer 取向差、立方 CSL 双陪集与 Brandon 判据、Kubin–Mortensen GND、Mackenzie PDF 与 PF/IPF/ODF MUD 归一化推导 | 需核对论文方法学公式与晶体学约定的研究者 |
+| **[Python API 与批处理指南 (`docs/PYTHON_API.md`)](docs/PYTHON_API.md)** | `opencrystal.core` 全部函数签名、返回值字典速查表及 4 套可直接运行的无头批处理与自动化出图脚本 | 需在 Jupyter / 脚本中批量处理 `.ctf` 数据的开发者 |
+
 ---
 
 ## 核心功能
@@ -11,7 +23,7 @@
   - 支持 **IPF-X / IPF-Y / IPF-Z、BC、BS、MAD、Phase Map、Unique Grain、KAM、GROD、GOS、GND (log₁₀ m⁻²)、再结晶 (Rex/Sub/Def)、施密特因子 (Schmid)** 全部 14 种图层。
   - **BC 衬度实时融合滑块（0%–80%）**，一键生成 AZtecCrystal 风格 `BC + IPF` 复合图。
   - **矢量晶界与 CSL 叠加**：LAGB (2–15°)、HAGB (>15°)、相界、CSL Σ3 / Σ5 / Σ7 / Σ9 / Σ11 / Σ27（精确立方双陪集匹配 + Brandon 判据），支持单独开关与自定义配色。
-  - **交互工具**：滚轮居中缩放、平移、**点查询（高亮晶粒 + 实时 3D 晶胞）**、**线扫剖面（P2P/P2O/BC）**、**矩形 ROI 裁剪**，完整支持撤销/重做。
+  - **交互工具**：滚轮居中缩放、平移、**点查询（高亮晶粒 + 实时 3D 晶胞）**、**线扫剖面（P2P/P2O/BC）**、**矩形 ROI 裁剪**，完整支持 15 步撤销/重做。
   - **出版级导出**：内置自适应比例尺（µm）、RD/TD/ND 坐标系、浮动 IPF 三角色标与标量色条，一键导出 150/300/600 DPI 的 PNG / TIFF / SVG。
 - **实时 3D 晶胞取向视图**：轻量级抗锯齿 3D 晶胞渲染，支持鼠标拖拽旋转、滚轮缩放，点击像素或晶粒表瞬间更新立方/六方晶胞取向与 `(hkl)[uvw]`。
 - **科学统计与织构分析面板**：
@@ -83,6 +95,8 @@ pip install pytest pillow
 - **GND 估算**：采用 Kubin–Mortensen 模型 $\rho_{\text{GND}} = \frac{\alpha\,\theta_{\text{rad}}}{u\,b}$。
 - **CSL 识别**：基于立方点群 24 对称操作的精确双陪集四元数匹配，默认 Brandon 容差 $\Delta\theta = 15^\circ / \sqrt{\Sigma}$。
 
+详见 [算法与晶体学原理手册 (`docs/SCIENTIFIC_REFERENCE.md`)](docs/SCIENTIFIC_REFERENCE.md)。
+
 ---
 
 ## 项目结构
@@ -94,6 +108,11 @@ OpenCrystal/
 ├── pyproject.toml               # 项目元数据与依赖定义
 ├── requirements.txt             # pip 依赖清单
 ├── LICENSE                      # MIT 开源许可证
+├── docs/                        # 完整中文文档与高清界面图集
+│   ├── USER_MANUAL.md           # 桌面端图文使用说明书
+│   ├── SCIENTIFIC_REFERENCE.md  # 算法与晶体学原理手册
+│   ├── PYTHON_API.md            # Python API 与批处理指南
+│   └── images/                  # 文档高清截图（01–06）
 ├── scripts/
 │   └── build_macos_app.py       # 生成原生 macOS OpenCrystal.app 与高分图标
 ├── opencrystal/
