@@ -99,10 +99,24 @@ def test_main_window_full_workflow_and_screenshots(qapp, tmp_path: Path):
         win.plots_panel.tabs.setCurrentIndex(0)  # Statistics tab
         _grab_window(win, shot_dir / "gui_view1_ipfz_stats.png")
 
-        # Exercise all 14 map modes cleanly without errors
+        # Exercise all map modes (including white-background GB / TB mode) cleanly without errors
         for mode_key, _label in MAP_MODES:
             win.set_map_mode(mode_key)
             _pump(3)
+
+        # Verify pure white-background GB / TB mode with HAGB + CSL Σ3 overlays
+        win.set_map_mode("GB")
+        win.set_overlay_enabled("LAGB", False)
+        win.set_overlay_enabled("HAGB", True)
+        win.set_overlay_enabled("CSL3", True)
+        _pump(4)
+        gb_rgb, gb_meta = win.map_canvas._build_display_layer()
+        assert int(gb_rgb.min()) == 255 and int(gb_rgb.max()) == 255
+        assert gb_meta["dark_bg"] is False
+        assert gb_meta["legend_items"] and any("Σ3" in lbl for _c, lbl in gb_meta["legend_items"])
+        gb_out = tmp_path / "export_gb_tb.png"
+        win.map_canvas.export_figure(str(gb_out), dpi=180)
+        assert gb_out.exists() and gb_out.stat().st_size > 5_000
 
         # View 2: KAM map + Texture tab (PF {100}/{110}/{111})
         win.set_map_mode("KAM")
@@ -582,16 +596,23 @@ def test_plots_panel_series_toggles_and_clipboard(qapp, tmp_path: Path):
         for k in ("scalar_mean", "scalar_median", "scalar_p90"):
             panel.set_series_visible(k, True)
 
-        # --- 4. Texture Tab: toggles across PF/IPF/ODF + PNG clipboard ---
-        win.compute_texture_sync(submode="pf")
-        _pump(6)
-        assert panel.copy_texture_image(dpi=240) is True
-        img_tex = clipboard.image()
-        assert not img_tex.isNull()
-        assert img_tex.width() > 400 and img_tex.height() > 400
-
+        # --- 4. Texture Tab: toggles across PF/IPF/ODF + compact PNG clipboard & file export ---
         for sub in ("pf", "ipf", "odf"):
-            panel.set_texture_submode(sub)
+            win.compute_texture_sync(submode=sub)
+            _pump(6)
+            assert panel.copy_texture_image(dpi=240) is True
+            img_tex = clipboard.image()
+            assert not img_tex.isNull()
+            assert img_tex.width() > 400 and img_tex.height() > 400
+            # Compact default layout: landscape aspect ratio without excessive vertical whitespace
+            assert img_tex.width() / img_tex.height() >= 1.30, (
+                f"{sub} export should be compact landscape, got {img_tex.width()}x{img_tex.height()}"
+            )
+
+            out_tex = tmp_path / f"texture_{sub}_compact.png"
+            assert panel.export_texture_image(str(out_tex), dpi=240) is True
+            assert out_tex.exists() and out_tex.stat().st_size > 5_000
+
             panel.set_series_visible("tex_contour_lines", False)
             panel.set_series_visible("tex_guides", False)
             _pump(3)

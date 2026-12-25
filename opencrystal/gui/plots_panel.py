@@ -125,6 +125,8 @@ class PlotsPanelWidget(QWidget):
         self._series_visible: dict[str, bool] = dict(DEFAULT_SERIES_VISIBILITY)
         self._series_checks: dict[str, QCheckBox] = {}
         self._btn_orig_labels: dict[int, str] = {}
+        self._last_tex_canvas_size: tuple[int, int] = (0, 0)
+        self._tex_resize_pending: bool = False
 
         self._build_ui()
 
@@ -388,9 +390,18 @@ class PlotsPanelWidget(QWidget):
 
         self.btn_copy_tex = QToolButton()
         self.btn_copy_tex.setText("复制图像")
-        self.btn_copy_tex.setToolTip("复制当前极图 / 反极图 / ODF 高清图像到剪贴板")
+        self.btn_copy_tex.setToolTip("单击复制当前紧凑版极图 / 反极图 / ODF 高清图像到剪贴板，下拉可复制 300 DPI 或保存为文件")
+        self.btn_copy_tex.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.btn_copy_tex.setEnabled(False)
         self.btn_copy_tex.clicked.connect(lambda _chk=False: self.copy_texture_image(240))
+        tex_menu = QMenu(self.btn_copy_tex)
+        act_tex_300 = QAction("复制高清图像 (300 DPI)", tex_menu)
+        act_tex_300.triggered.connect(lambda _chk=False: self.copy_texture_image(300))
+        act_tex_save = QAction("保存紧凑图像 (PNG / TIFF / SVG)...", tex_menu)
+        act_tex_save.triggered.connect(lambda _chk=False: self._on_export_texture_dialog())
+        tex_menu.addAction(act_tex_300)
+        tex_menu.addAction(act_tex_save)
+        self.btn_copy_tex.setMenu(tex_menu)
         mode_row.addWidget(self.btn_copy_tex)
         lay.addLayout(mode_row)
 
@@ -419,9 +430,10 @@ class PlotsPanelWidget(QWidget):
         tex_lay.addStretch(1)
         lay.addWidget(tex_strip)
 
-        self.tex_fig = Figure(figsize=(4.6, 5.2), dpi=105)
+        self.tex_fig = Figure(figsize=(4.9, 3.6), dpi=105)
         self.tex_canvas = FigureCanvasQTAgg(self.tex_fig)
         self.tex_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.tex_canvas.mpl_connect("resize_event", self._on_tex_canvas_resized)
         lay.addWidget(self.tex_canvas, 1)
 
         self.tabs.addTab(tab, "织构")
@@ -596,6 +608,7 @@ class PlotsPanelWidget(QWidget):
         dpi: int = 240,
         label: str = "图表",
         button: QWidget | None = None,
+        pad_inches: float = 0.08,
     ) -> bool:
         """Render a Matplotlib figure to an in-memory PNG and copy it to the system clipboard."""
         app = QApplication.instance()
@@ -608,7 +621,7 @@ class PlotsPanelWidget(QWidget):
             dpi=dpi,
             facecolor=self._palette.mpl_fig_bg,
             bbox_inches="tight",
-            pad_inches=0.08,
+            pad_inches=pad_inches,
         )
         qimg = QImage.fromData(buf.getvalue(), "PNG")
         if qimg.isNull():
@@ -740,23 +753,80 @@ class PlotsPanelWidget(QWidget):
             lines.append(f"{float(c):.6g}\t{float(h):.6g}")
         return self._copy_text_to_clipboard("\n".join(lines), label=f"{choice} 分布数据 (TSV)", button=self.btn_copy_stats)
 
-    def copy_texture_image(self, dpi: int = 240) -> bool:
-        """Copy the active Texture (PF/IPF/ODF) figure to clipboard as high-DPI PNG."""
-        has_data = (
+    def _has_active_texture_data(self) -> bool:
+        return (
             (self._texture_submode == "pf" and bool(self._pf_results))
             or (self._texture_submode == "ipf" and bool(self._ipf_results))
             or (self._texture_submode == "odf" and bool(self._odf_result and self._odf_result.get("sections")))
         )
-        if not has_data:
+
+    def _build_compact_texture_export_figure(self, dpi: int = 240) -> Figure:
+        """Build a dedicated compact publication-ready Figure for the active PF / IPF / ODF."""
+        style = str(self.combo_tex_style.currentData() or "contour")
+        has_cb = (self._texture_submode == "odf") or (style == "contour")
+        fig_w = 5.0
+        if self._texture_submode == "odf":
+            fig_h = 3.25
+        elif has_cb:
+            fig_h = 3.15
+        else:
+            fig_h = 2.55
+        export_fig = Figure(figsize=(fig_w, fig_h), dpi=dpi)
+        self._render_texture_on_figure(export_fig)
+        return export_fig
+
+    def copy_texture_image(self, dpi: int = 240) -> bool:
+        """Copy the active Texture (PF/IPF/ODF) figure to clipboard as a compact high-DPI PNG."""
+        if not self._has_active_texture_data():
             self.status_message.emit("请先点击“计算织构”后再复制织构图像")
             return False
         labels = {"pf": "极图 (PF)", "ipf": "反极图 (IPF)", "odf": "ODF 截面"}
+        export_fig = self._build_compact_texture_export_figure(dpi=dpi)
         return self._copy_figure_to_clipboard(
-            self.tex_fig,
+            export_fig,
             dpi=dpi,
             label=labels.get(self._texture_submode, "织构图"),
             button=self.btn_copy_tex,
+            pad_inches=0.06,
         )
+
+    def export_texture_image(self, path: str, dpi: int = 300) -> bool:
+        """Export the active Texture (PF/IPF/ODF) figure to PNG/TIFF/SVG with compact layout."""
+        if not self._has_active_texture_data():
+            self.status_message.emit("请先点击“计算织构”后再导出织构图像")
+            return False
+        export_fig = self._build_compact_texture_export_figure(dpi=dpi)
+        export_fig.savefig(
+            path,
+            dpi=dpi,
+            facecolor=self._palette.mpl_fig_bg,
+            bbox_inches="tight",
+            pad_inches=0.06,
+        )
+        labels = {"pf": "极图 (PF)", "ipf": "反极图 (IPF)", "odf": "ODF 截面"}
+        self.status_message.emit(
+            f"已导出紧凑版{labels.get(self._texture_submode, '织构图')}至 {path} ({dpi} DPI)"
+        )
+        return True
+
+    def _on_export_texture_dialog(self) -> None:
+        if not self._has_active_texture_data():
+            self.status_message.emit("请先点击“计算织构”后再导出织构图像")
+            return
+        proj = self._dataset.project if (self._dataset is not None and self._dataset.project) else "opencrystal"
+        default_name = f"{proj}_{self._texture_submode}.png"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存紧凑版织构图像",
+            default_name,
+            "PNG 图像 (*.png);;TIFF 图像 (*.tiff *.tif);;SVG 矢量图 (*.svg)",
+        )
+        if not path:
+            return
+        try:
+            self.export_texture_image(path, dpi=300)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", f"保存织构图像失败：\n{exc}")
 
     def copy_line_image(self, dpi: int = 240) -> bool:
         """Copy the Line Profile figure to clipboard as high-DPI PNG."""
@@ -1255,8 +1325,111 @@ class PlotsPanelWidget(QWidget):
     # ------------------------------------------------------------------
     # Render Tab 2: Texture (PF / IPF / ODF)
     # ------------------------------------------------------------------
-    def render_texture(self) -> None:
-        fig = self.tex_fig
+    def _on_tex_canvas_resized(self, event: Any) -> None:
+        w = int(getattr(event, "width", 0) or 0)
+        h = int(getattr(event, "height", 0) or 0)
+        if w < 40 or h < 40:
+            return
+        prev_w, prev_h = self._last_tex_canvas_size
+        if abs(w - prev_w) < 10 and abs(h - prev_h) < 10:
+            return
+        self._last_tex_canvas_size = (w, h)
+        if not self._has_active_texture_data() or self._tex_resize_pending:
+            return
+        self._tex_resize_pending = True
+
+        def _rerender() -> None:
+            self._tex_resize_pending = False
+            if self._has_active_texture_data():
+                self.render_texture()
+
+        QTimer.singleShot(45, _rerender)
+
+    @staticmethod
+    def _compute_texture_layout(
+        fig: Figure,
+        *,
+        n_panels: int,
+        left_margin: float,
+        right_margin: float,
+        gap: float,
+        data_aspect: float,
+        has_colorbar: bool,
+        gap_panel_cb_in: float = 0.14,
+        panel_title_h_in: float = 0.22,
+        gap_title_panels_in: float = 0.14,
+        main_title_h_in: float = 0.36,
+    ) -> dict[str, float]:
+        """Compute compact, aspect-aware figure-fraction layout for PF / IPF / ODF."""
+        fig_w, fig_h = fig.get_size_inches()
+        fig_w = max(float(fig_w), 2.5)
+        fig_h = max(float(fig_h), 1.8)
+        n = max(1, int(n_panels))
+
+        avail_w = max(0.30, 1.0 - left_margin - right_margin - (n - 1) * gap)
+        panel_w = min(0.34, avail_w / n)
+        panel_h_in = panel_w * fig_w * max(0.35, float(data_aspect))
+
+        if has_colorbar:
+            cb_label_h_in = 0.36
+            cb_bar_h_in = min(0.16, max(0.11, 0.046 * fig_h))
+            cb_gap_in = gap_panel_cb_in
+        else:
+            cb_label_h_in = 0.0
+            cb_bar_h_in = 0.0
+            cb_gap_in = 0.0
+
+        overhead_in = (
+            cb_label_h_in
+            + cb_bar_h_in
+            + cb_gap_in
+            + panel_title_h_in
+            + gap_title_panels_in
+            + main_title_h_in
+            + 0.14
+        )
+        max_panel_h_in = max(0.55, fig_h - overhead_in)
+        if panel_h_in > max_panel_h_in:
+            scale = max_panel_h_in / panel_h_in
+            panel_w *= scale
+            gap *= scale
+            panel_h_in = max_panel_h_in
+
+        group_w = n * panel_w + (n - 1) * gap
+        center_x = left_margin + 0.5 * (1.0 - left_margin - right_margin)
+        start_x = center_x - 0.5 * group_w
+
+        stack_h_in = (
+            cb_label_h_in
+            + cb_bar_h_in
+            + cb_gap_in
+            + panel_h_in
+            + panel_title_h_in
+            + gap_title_panels_in
+            + main_title_h_in
+        )
+        y0_in = max(0.06, 0.5 * (fig_h - stack_h_in))
+
+        cb_bottom_in = y0_in + cb_label_h_in
+        panel_bottom_in = cb_bottom_in + cb_bar_h_in + cb_gap_in
+        panel_top_in = panel_bottom_in + panel_h_in
+        title_y_in = panel_top_in + panel_title_h_in + gap_title_panels_in + 0.5 * main_title_h_in
+
+        return {
+            "start_x": start_x,
+            "panel_w": panel_w,
+            "gap": gap,
+            "group_w": group_w,
+            "center_x": center_x,
+            "panel_bottom": panel_bottom_in / fig_h,
+            "panel_height": panel_h_in / fig_h,
+            "title_y": min(0.96, title_y_in / fig_h),
+            "cb_bottom": cb_bottom_in / fig_h,
+            "cb_height": cb_bar_h_in / fig_h,
+            "stack_h_in": stack_h_in,
+        }
+
+    def _render_texture_on_figure(self, fig: Figure) -> None:
         pal = self._palette
         fig.clear()
         fig.set_facecolor(pal.mpl_fig_bg)
@@ -1270,6 +1443,8 @@ class PlotsPanelWidget(QWidget):
         else:
             self._render_odf(fig)
 
+    def render_texture(self) -> None:
+        self._render_texture_on_figure(self.tex_fig)
         self.tex_canvas.draw_idle()
 
     def _render_empty_texture(self, fig: Figure, msg: str) -> None:
@@ -1295,31 +1470,50 @@ class PlotsPanelWidget(QWidget):
         show_contours = self.is_series_visible("tex_contour_lines")
         show_guides = self.is_series_visible("tex_guides")
 
+        xlim = (-1.12, 1.12)
+        ylim = (-1.06, 1.20)
+        data_aspect = (ylim[1] - ylim[0]) / (xlim[1] - xlim[0])
+        layout = self._compute_texture_layout(
+            fig,
+            n_panels=n,
+            left_margin=0.025,
+            right_margin=0.058 if show_guides else 0.030,
+            gap=0.036 if show_guides else 0.032,
+            data_aspect=data_aspect,
+            has_colorbar=(style == "contour"),
+            gap_panel_cb_in=0.14,
+            panel_title_h_in=0.22,
+            gap_title_panels_in=0.13,
+            main_title_h_in=0.36,
+        )
+
         phase_name = self._pf_results[0].get("phase_name", "")
         proj = self._pf_results[0].get("projection", "equal_area")
         proj_cn = "等面积" if proj == "equal_area" else "赤平投影"
         fig.text(
-            0.5,
-            0.85,
+            layout["center_x"],
+            layout["title_y"],
             f"极图 PF — {phase_name}\n({proj_cn}, Max = {global_max:.2f} MUD)",
             ha="center",
             va="center",
             fontsize=9.3,
             fontweight="bold",
             color=pal.mpl_text,
-            linespacing=1.35,
+            linespacing=1.32,
         )
 
-        panel_w = 0.285
-        gap = 0.040
-        start_x = 0.5 - (n * panel_w + (n - 1) * gap) * 0.5
+        panel_w = layout["panel_w"]
+        gap = layout["gap"]
+        start_x = layout["start_x"]
 
         for idx, res in enumerate(self._pf_results):
-            ax = fig.add_axes([start_x + idx * (panel_w + gap), 0.24, panel_w, 0.50])
+            ax = fig.add_axes(
+                [start_x + idx * (panel_w + gap), layout["panel_bottom"], panel_w, layout["panel_height"]]
+            )
             ax.set_facecolor(pal.mpl_fig_bg)
             ax.set_aspect("equal")
-            ax.set_xlim(-1.18, 1.18)
-            ax.set_ylim(-1.18, 1.18)
+            ax.set_xlim(*xlim)
+            ax.set_ylim(*ylim)
             ax.axis("off")
 
             if style == "scatter":
@@ -1347,14 +1541,20 @@ class PlotsPanelWidget(QWidget):
             if show_guides:
                 ax.plot([-1.0, 1.0], [0.0, 0.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
                 ax.plot([0.0, 0.0], [-1.0, 1.0], color=pal.text_muted, lw=0.6, ls=":", zorder=9)
-                ax.text(1.06, 0.0, "RD", color=pal.text_secondary, fontsize=7.5, va="center", ha="left", zorder=11)
-                ax.text(0.0, 1.06, "TD", color=pal.text_secondary, fontsize=7.5, va="bottom", ha="center", zorder=11)
+                ax.text(
+                    1.06, 0.0, "RD", color=pal.text_secondary, fontsize=7.5, va="center", ha="left", zorder=11, clip_on=False
+                )
+                ax.text(
+                    0.0, 1.05, "TD", color=pal.text_secondary, fontsize=7.5, va="bottom", ha="center", zorder=11, clip_on=False
+                )
 
             lbl = str(res.get("hkl_label", res.get("hkl", "")))
-            ax.set_title(lbl, fontsize=10, fontweight="bold", color=pal.mpl_text, pad=8)
+            ax.set_title(lbl, fontsize=10, fontweight="bold", color=pal.mpl_text, pad=5)
 
         if style == "contour":
-            cax = fig.add_axes([0.16, 0.12, 0.68, 0.032], zorder=20)
+            cb_w = min(0.70, max(0.46, layout["group_w"] * 0.78))
+            cb_x = layout["center_x"] - 0.5 * cb_w
+            cax = fig.add_axes([cb_x, layout["cb_bottom"], cb_w, layout["cb_height"]], zorder=20)
             sm = cm.ScalarMappable(norm=norm, cmap=cmap)
             sm.set_array([])
             cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
@@ -1376,26 +1576,50 @@ class PlotsPanelWidget(QWidget):
         show_contours = self.is_series_visible("tex_contour_lines")
         show_guides = self.is_series_visible("tex_guides")
 
+        # Estimate data aspect ratio directly from the fundamental triangle geometry
+        bx0 = np.asarray(self._ipf_results[0]["boundary_x"], dtype=np.float64)
+        by0 = np.asarray(self._ipf_results[0]["boundary_y"], dtype=np.float64)
+        span0 = max(float(np.max(bx0) - np.min(bx0)), float(np.max(by0) - np.min(by0)), 0.2)
+        dx0 = float(np.max(bx0) - np.min(bx0)) + 0.26 * span0
+        dy0 = float(np.max(by0) - np.min(by0)) + 0.43 * span0
+        data_aspect = dy0 / max(dx0, 1e-6)
+
+        layout = self._compute_texture_layout(
+            fig,
+            n_panels=n,
+            left_margin=0.032,
+            right_margin=0.032,
+            gap=0.052,
+            data_aspect=data_aspect,
+            has_colorbar=(style == "contour"),
+            gap_panel_cb_in=0.14,
+            panel_title_h_in=0.22,
+            gap_title_panels_in=0.13,
+            main_title_h_in=0.36,
+        )
+
         phase_name = self._ipf_results[0].get("phase_name", "")
         fig.text(
-            0.5,
-            0.85,
+            layout["center_x"],
+            layout["title_y"],
             f"反极图 IPF — {phase_name}\n(Max = {global_max:.2f} MUD)",
             ha="center",
             va="center",
             fontsize=9.3,
             fontweight="bold",
             color=pal.mpl_text,
-            linespacing=1.35,
+            linespacing=1.32,
         )
 
-        panel_w = 0.260
-        gap = 0.068
-        start_x = 0.5 - (n * panel_w + (n - 1) * gap) * 0.5
+        panel_w = layout["panel_w"]
+        gap = layout["gap"]
+        start_x = layout["start_x"]
         dir_names = {"X": "RD (X0)", "Y": "TD (Y0)", "Z": "ND (Z0)"}
 
         for idx, res in enumerate(self._ipf_results):
-            ax = fig.add_axes([start_x + idx * (panel_w + gap), 0.24, panel_w, 0.48])
+            ax = fig.add_axes(
+                [start_x + idx * (panel_w + gap), layout["panel_bottom"], panel_w, layout["panel_height"]]
+            )
             ax.set_facecolor(pal.mpl_fig_bg)
             ax.set_aspect("equal")
             ax.axis("off")
@@ -1429,8 +1653,8 @@ class PlotsPanelWidget(QWidget):
             xmin, xmax = float(np.min(bx)), float(np.max(bx))
             ymin, ymax = float(np.min(by)), float(np.max(by))
             span = max(xmax - xmin, ymax - ymin, 0.2)
-            ax.set_xlim(xmin - 0.14 * span, xmax + 0.14 * span)
-            ax.set_ylim(ymin - 0.24 * span, ymax + 0.24 * span)
+            ax.set_xlim(xmin - 0.13 * span, xmax + 0.13 * span)
+            ax.set_ylim(ymin - 0.22 * span, ymax + 0.21 * span)
 
             if show_guides:
                 ymid = 0.5 * (ymin + ymax)
@@ -1438,18 +1662,23 @@ class PlotsPanelWidget(QWidget):
                 for vx, vy, vlbl in res.get("vertices", []):
                     fx, fy = float(vx), float(vy)
                     if fy > ymid:
-                        tx, ty, ha, va = fx, fy + span * 0.07, "center", "bottom"
+                        tx, ty, ha, va = fx, fy + span * 0.06, "center", "bottom"
                     elif fx < xmid:
-                        tx, ty, ha, va = fx, fy - span * 0.08, "left", "top"
+                        tx, ty, ha, va = fx, fy - span * 0.07, "left", "top"
                     else:
-                        tx, ty, ha, va = fx, fy - span * 0.08, "right", "top"
-                    ax.text(tx, ty, str(vlbl), color=pal.mpl_text, fontsize=7.2, fontweight="bold", ha=ha, va=va, zorder=11)
+                        tx, ty, ha, va = fx, fy - span * 0.07, "right", "top"
+                    ax.text(
+                        tx, ty, str(vlbl), color=pal.mpl_text, fontsize=7.3, fontweight="bold",
+                        ha=ha, va=va, zorder=11, clip_on=False,
+                    )
 
             rdir = str(res.get("ref_dir", ""))
-            ax.set_title(dir_names.get(rdir, rdir), fontsize=9.5, fontweight="bold", color=pal.mpl_text, pad=10)
+            ax.set_title(dir_names.get(rdir, rdir), fontsize=9.5, fontweight="bold", color=pal.mpl_text, pad=5)
 
         if style == "contour":
-            cax = fig.add_axes([0.16, 0.12, 0.68, 0.032], zorder=20)
+            cb_w = min(0.70, max(0.46, layout["group_w"] * 0.78))
+            cb_x = layout["center_x"] - 0.5 * cb_w
+            cax = fig.add_axes([cb_x, layout["cb_bottom"], cb_w, layout["cb_height"]], zorder=20)
             sm = cm.ScalarMappable(norm=norm, cmap=cmap)
             sm.set_array([])
             cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
@@ -1474,25 +1703,41 @@ class PlotsPanelWidget(QWidget):
         show_contours = self.is_series_visible("tex_contour_lines")
         show_guides = self.is_series_visible("tex_guides")
 
+        layout = self._compute_texture_layout(
+            fig,
+            n_panels=len(sec_keys),
+            left_margin=0.125,
+            right_margin=0.035,
+            gap=0.048,
+            data_aspect=1.0,
+            has_colorbar=True,
+            gap_panel_cb_in=0.44,
+            panel_title_h_in=0.22,
+            gap_title_panels_in=0.13,
+            main_title_h_in=0.36,
+        )
+
         fig.text(
-            0.5,
-            0.85,
+            layout["center_x"],
+            layout["title_y"],
             f"ODF 截面 — {res.get('phase_name', '')}\n(Bunge φ₂ 切片, Max = {global_max:.2f} MUD)",
             ha="center",
             va="center",
             fontsize=9.3,
             fontweight="bold",
             color=pal.mpl_text,
-            linespacing=1.35,
+            linespacing=1.32,
         )
 
         P1, PP = np.meshgrid(phi1, Phi)
-        panel_w = 0.240
-        gap = 0.052
-        start_x = 0.140
+        panel_w = layout["panel_w"]
+        gap = layout["gap"]
+        start_x = layout["start_x"]
 
         for idx, phi2_val in enumerate(sec_keys):
-            ax = fig.add_axes([start_x + idx * (panel_w + gap), 0.24, panel_w, 0.48])
+            ax = fig.add_axes(
+                [start_x + idx * (panel_w + gap), layout["panel_bottom"], panel_w, layout["panel_height"]]
+            )
             style_matplotlib_axes(ax, pal, grid=False)
             grid_vals = np.asarray(sections[phi2_val], dtype=np.float64)
             levels = np.linspace(0.0, global_max, 14)
@@ -1521,9 +1766,11 @@ class PlotsPanelWidget(QWidget):
                 ax.set_ylabel("Φ (°)", fontsize=8.6, labelpad=4)
             else:
                 ax.set_yticklabels([])
-            ax.set_title(f"φ₂ = {phi2_val:g}°", fontsize=9.8, fontweight="bold", color=pal.mpl_text, pad=6)
+            ax.set_title(f"φ₂ = {phi2_val:g}°", fontsize=9.8, fontweight="bold", color=pal.mpl_text, pad=5)
 
-        cax = fig.add_axes([0.16, 0.11, 0.68, 0.032], zorder=20)
+        cb_w = min(0.72, max(0.46, layout["group_w"] * 0.84))
+        cb_x = layout["center_x"] - 0.5 * cb_w
+        cax = fig.add_axes([cb_x, layout["cb_bottom"], cb_w, layout["cb_height"]], zorder=20)
         sm = cm.ScalarMappable(norm=norm, cmap=cmap)
         sm.set_array([])
         cb = fig.colorbar(sm, cax=cax, orientation="horizontal")

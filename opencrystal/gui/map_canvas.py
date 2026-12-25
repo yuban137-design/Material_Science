@@ -49,6 +49,7 @@ MAP_MODES: list[tuple[str, str]] = [
     ("MAD", "MAD (平均角偏差)"),
     ("Phase", "相分布图 (Phase Map)"),
     ("Grain", "晶粒唯一色图 (Unique Grain)"),
+    ("GB", "晶界与孪晶界 (GB / TB 白底)"),
     ("KAM", "KAM (核平均取向差)"),
     ("GROD", "GROD (晶粒参考取向偏差)"),
     ("GOS", "GOS (晶粒取向扩展)"),
@@ -892,6 +893,59 @@ class MapCanvasWidget(QWidget):
             else:
                 rgb = self._blend_with_bc(self._get_ipf_rgb("Z"), ds.indexed_mask)
                 meta["title"] = "晶粒唯一色图 (计算中...)"
+            return rgb, meta
+
+        if mode == "GB":
+            # Pure crisp white background showing only enabled grain / twin / CSL boundaries
+            rgb = np.full((ds.ny, ds.nx, 3), 255, dtype=np.uint8)
+            items: list[tuple[tuple[int, int, int], str]] = []
+            title = "晶界与孪晶界分布 (GB / TB)"
+
+            def _to_rgb255(color_str: str) -> tuple[int, int, int]:
+                r_f, g_f, b_f = matplotlib.colors.to_rgb(color_str)
+                return (int(round(r_f * 255)), int(round(g_f * 255)), int(round(b_f * 255)))
+
+            bs = (
+                self._boundary_result.summary_stats(lagb_min=self._lagb_min, hagb_min=self._hagb_min)
+                if self._boundary_result is not None
+                else None
+            )
+            csl_dict = bs.get("csl", {}) if isinstance(bs, dict) else {}
+
+            st_hagb = self._overlays["HAGB"]
+            if st_hagb.enabled:
+                pct_txt = f": {bs['hagb_pct']:.1f}%" if bs is not None else ""
+                items.append((_to_rgb255(st_hagb.color), f"GB (≥{self._hagb_min:g}°){pct_txt}"))
+
+            st_csl3 = self._overlays["CSL3"]
+            if st_csl3.enabled:
+                c3 = csl_dict.get(3, {}) if isinstance(csl_dict, dict) else {}
+                c3_pct = float(c3.get("pct_of_hagb", 0.0)) if isinstance(c3, dict) else 0.0
+                pct_txt = f": {c3_pct:.1f}%" if bs is not None else ""
+                items.append((_to_rgb255(st_csl3.color), f"TB (Σ3){pct_txt}"))
+                if bs is not None:
+                    title = f"晶界与孪晶界分布 (GB / TB | Σ3: {c3_pct:.1f}%)"
+
+            st_lagb = self._overlays["LAGB"]
+            if st_lagb.enabled:
+                pct_txt = f": {bs['lagb_pct']:.1f}%" if bs is not None else ""
+                items.append((_to_rgb255(st_lagb.color), f"LAGB ({self._lagb_min:g}–{self._hagb_min:g}°){pct_txt}"))
+
+            st_phase = self._overlays["Phase"]
+            if st_phase.enabled and bs is not None and bs.get("phase_boundary_length_um", 0.0) > 0.0:
+                items.append((_to_rgb255(st_phase.color), f"相界: {bs['phase_boundary_pct']:.1f}%"))
+
+            for sig in (5, 7, 9, 11, 27):
+                st_sig = self._overlays.get(f"CSL{sig}")
+                if st_sig is not None and st_sig.enabled:
+                    cs = csl_dict.get(sig, {}) if isinstance(csl_dict, dict) else {}
+                    cs_pct = float(cs.get("pct_of_hagb", 0.0)) if isinstance(cs, dict) else 0.0
+                    pct_txt = f": {cs_pct:.1f}%" if bs is not None else ""
+                    items.append((_to_rgb255(st_sig.color), f"CSL Σ{sig}{pct_txt}"))
+
+            meta["title"] = title
+            meta["dark_bg"] = False
+            meta["legend_items"] = items or None
             return rgb, meta
 
         if mode == "Rex":
